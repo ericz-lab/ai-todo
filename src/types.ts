@@ -92,16 +92,6 @@ export type Run = {
   finishedAt: string | null;
 };
 
-/** An operation the chat assistant asks the app to perform. */
-export type Action =
-  | ({ op: "add" } & Draft)
-  | { op: "done" | "reopen" | "delete" | "start" | "defer" | "review" | "accept"; id: number }
-  | { op: "reject"; id: number; reason: string }
-  | ({ op: "update"; id: number; plan?: string } & Patch)
-  | { op: "record"; id: number; content: string }
-  | { op: "plan"; id: number; content: string; expectedVersion?: number }
-  | { op: "edit-record"; id: number; recordId: number; content: string };
-
 export const STATUSES: Status[] = ["open", "doing", "review", "deferred", "done", "dropped"];
 export const PRIORITIES: Priority[] = [0, 1, 2, 3];
 export const SOURCES: Source[] = ["manual", "ai", "chat", "cli"];

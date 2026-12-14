@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createTodo, updateTodo, openDb } from "./db.ts";
+import { openDb } from "./db.ts";
 import { actionDue, createServer } from "./index.ts";
 import type { Run, Todo } from "./types.ts";
 
@@ -36,8 +36,7 @@ const space = Bun.serve({
       { value: "claude/basic", runtime: "claude", tier: "basic", model: "haiku" }, { value: "claude/advanced", runtime: "claude", tier: "advanced", model: "fable", unavailable: "signed-out" },
       { value: "dsh/basic", runtime: "dsh", tier: "basic", model: "deepseek-flash" }, { value: "far/basic", runtime: "far", tier: "basic", model: "gpt-6-luna" },
     ] });
-    if (url.pathname.endsWith("/widget.js")) return new Response("window.SpaceChat={}", { headers: { "content-type": "application/javascript", etag: '"w1"' } });
-    return Response.json({ ok: true, threads: [] });
+    return Response.json({ ok: false, error: "not stubbed" }, { status: 404 });
   },
 });
 
@@ -197,24 +196,30 @@ describe("service", () => {
     expect((await run({ kind: "deploy" })).status).toBe(400);
     expect((await run({ permission: "root" })).status).toBe(400);
   });
-  test("chat context and applied actions", async () => {
-    const ctx = await j("/api/ai/context?timezone=Asia/Shanghai");
-    expect(ctx.body).not.toHaveProperty("model");
-    expect(ctx.body.tools).toEqual(["WebSearch", "WebFetch"]);
-    expect(String(ctx.body.text)).toContain(`- #${todo.id} · 买牛奶 · due 2026-09-23 · p1 · #购物 · (doing)`);
-    expect(String(ctx.body.text)).toContain("Answer language: zh");
-    // The page in English asks for English answers; an unknown value keeps the configured language.
-    expect(String((await j("/api/ai/context?timezone=Asia/Shanghai&lang=en")).body.text)).toContain("Answer language: en");
-    expect(String((await j("/api/ai/context?lang=xx")).body.text)).toContain("Answer language: zh");
-    const text = `改好了。\n\n\`\`\`todo-actions\n[{"op":"done","id":${todo.id}},{"op":"add","title":"写月报","due":"2026-09-30","priority":2},{"op":"delete","id":999},{"op":"update","id":${todo.id},"due":"bad"}]\n\`\`\``;
-    const r = await j("/api/ai/apply", { method: "POST", body: JSON.stringify({ text }) });
-    expect(r.status).toBe(200);
-    const results = r.body.results as { op: string; ok: boolean; error?: string; todo?: Todo }[];
-    expect(results.map((x) => [x.op, x.ok])).toEqual([["done", true], ["add", true], ["delete", false]]);
-    expect(r.body.rejected).toBe(1);
-    expect(results[1]!.todo).toMatchObject({ title: "写月报", source: "chat" });
-    expect(((await j(`/api/todos/${todo.id}`)).body.todo as Todo).status).toBe("done");
-    expect((await j("/api/ai/apply", { method: "POST", body: JSON.stringify({}) })).status).toBe(400);
+  test("the change mark moves with every change and stays still on reads", async () => {
+    const mark = async () => String((await j("/api/changes")).body.mark);
+    const m0 = await mark();
+    await j("/api/todos?status=all");
+    expect(await mark()).toBe(m0);
+    await j(`/api/todos/${todo.id}`, { method: "PATCH", body: JSON.stringify({ priority: 2, source: "cli" }) });
+    const m1 = await mark();
+    expect(m1).not.toBe(m0);
+    // A second edit right after the first is folded into the same event, and still moves the mark.
+    await j(`/api/todos/${todo.id}`, { method: "PATCH", body: JSON.stringify({ priority: 3, source: "cli" }) });
+    const m2 = await mark();
+    expect(m2).not.toBe(m1);
+    await j(`/api/todos/${todo.id}/records`, { method: "POST", body: JSON.stringify({ content: "checked", source: "cli" }) });
+    const m3 = await mark();
+    expect(m3).not.toBe(m2);
+    const extra = (await j("/api/todos", { method: "POST", body: JSON.stringify({ title: "mark" }) })).body.todo as Todo;
+    const m4 = await mark();
+    expect(m4).not.toBe(m3);
+    await j("/api/todos/reorder", { method: "POST", body: JSON.stringify({ ids: [extra.id, todo.id] }) });
+    const m5 = await mark();
+    expect(m5).not.toBe(m4);
+    await j(`/api/todos/${extra.id}`, { method: "DELETE" });
+    expect(await mark()).not.toBe(m5);
+    await j(`/api/todos/${todo.id}`, { method: "PATCH", body: JSON.stringify({ priority: 1, source: "cli" }) });
   });
   test("the create action answers a receipt, and a repeated idempotency key answers the first todo", async () => {
     const send = (b: Record<string, unknown>) => j("/api/capabilities/create", { method: "POST", headers: { "x-space-caller": "space" }, body: JSON.stringify(b) });
@@ -296,30 +301,12 @@ describe("service", () => {
     const child = (detail.subtasks as Todo[])[0]!;
     expect(((await j(`/api/todos/${child.id}`)).body.parent as Todo).id).toBe(p.id);
     expect((await j("/api/todos", { method: "POST", body: JSON.stringify({ title: "x", parentId: child.id }) })).status).toBe(400);
-    const ctx = String((await j("/api/ai/context?timezone=Asia/Shanghai")).body.text);
-    expect(ctx).toContain(`- #${p.id} · 年终总结 · #工作 (0/2 subtasks done)\n  ↳ #${child.id} · 收集数据`);
-    const text = `拆好了。\n\n\`\`\`todo-actions\n[{"op":"add","title":"定稿","parentId":${p.id}}]\n\`\`\``;
-    const r = await j("/api/ai/apply", { method: "POST", body: JSON.stringify({ text }) });
-    expect((r.body.results as { todo: Todo }[])[0]!.todo.parentId).toBe(p.id);
+    const r = await j("/api/todos", { method: "POST", body: JSON.stringify({ title: "定稿", parentId: p.id, source: "cli" }) });
+    expect((r.body.todo as Todo).parentId).toBe(p.id);
     // Execute sees the steps of the task it is given.
     await sse(await fetch(`${base}/api/todos/${p.id}/execute`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }));
     const prompt = String(calls.filter((c) => c.body.tag === "execute").at(-1)!.body.prompt);
     expect(prompt).toContain("Its steps (subtasks):\n- [ ] 收集数据\n- [ ] 写初稿\n- [ ] 定稿");
-  });
-  test("drafts in a chat answer are cleaned for the preview", async () => {
-    const r = await j("/api/ai/drafts", { method: "POST", body: JSON.stringify({ text: "```todo-drafts\n[{\"title\":\"a\",\"due\":\"2026-10-01\"},{\"due\":\"x\"}]\n```" }) });
-    expect(r.body).toEqual({ ok: true, drafts: [{ title: "a", notes: "", due: "2026-10-01", priority: 0, tags: [], project: null }], rejected: 1, found: true });
-    expect((await j("/api/ai/drafts", { method: "POST", body: JSON.stringify({}) })).status).toBe(400);
-  });
-  test("the chat proxy forwards with the app token and never cookies", async () => {
-    const r = await fetch(`${base}/space/chat/threads?scope=todo`, { headers: { cookie: "session=1" } });
-    expect(r.status).toBe(200);
-    const up = calls.at(-1)!;
-    expect(up.path).toBe("/api/chat/threads");
-    expect(up.auth).toBe("Bearer sat_todo");
-    const w = await fetch(`${base}/space/chat/widget.js`);
-    expect(w.headers.get("etag")).toBe('"w1"');
-    expect(await w.text()).toBe("window.SpaceChat={}");
   });
   test("without ai-space the AI routes say so", async () => {
     const { server } = createServer({ db: openDb(":memory:"), port: 0, web: false });
@@ -329,7 +316,7 @@ describe("service", () => {
   });
 });
 
-test("defer through chat and CLI, filter through API, then restore", async () => {
+test("defer through the API and CLI, filter through API, then restore", async () => {
   const db = openDb(":memory:");
   const { server } = createServer({ db, port: 0, web: false });
   const url = `http://127.0.0.1:${server.port}`;
@@ -348,8 +335,7 @@ test("defer through chat and CLI, filter through API, then restore", async () =>
     const { todo } = await request("/api/todos", { title: "Deferred integration", due: "2026-01-01", tags: ["later"], project: "Later" });
     const { todo: child } = await request("/api/todos", { title: "Hidden child", parentId: todo.id });
     await request(`/api/todos/${todo.id}/records`, { content: "Keep this evidence" });
-    const applied = await request("/api/ai/apply", { text: '```todo-actions\n' + JSON.stringify([{ op: "defer", id: todo.id }]) + '\n```' });
-    expect(JSON.stringify(applied)).toContain('"deferred"');
+    expect((await request(`/api/todos/${todo.id}`, { status: "deferred", source: "chat" }, "PATCH")).todo.status).toBe("deferred");
     expect((await request("/api/todos")).todos).toEqual([]);
     const held = await request("/api/todos?status=deferred&tag=later&project=Later");
     expect(held.todos.map((t: Todo) => t.id)).toEqual([todo.id]);
@@ -364,21 +350,18 @@ test("defer through chat and CLI, filter through API, then restore", async () =>
     expect(detail.todo.due).toBe("2026-01-01");
     expect(detail.records[0].content).toBe("Keep this evidence");
     expect(detail.events.some((e: { kind: string }) => e.kind === "deferred")).toBe(true);
-  } finally { server.stop(true); db.close(); }
-});
-
-
-test("chat retains deferred parents beyond its list cap", async () => {
-  const db = openDb(":memory:");
-  const parent = createTodo(db, { title: "Deferred beyond cap" });
-  updateTodo(db, parent.id, { status: "deferred" });
-  const child = createTodo(db, { title: "Hidden doing step", parentId: parent.id });
-  updateTodo(db, child.id, { status: "doing" });
-  for (let i = 0; i < 301; i++) createTodo(db, { title: `Active ${i}`, project: "Active project" });
-  const { server } = createServer({ db, port: 0, web: false });
-  try {
-    const ctx = await (await fetch(`http://127.0.0.1:${server.port}/api/ai/context`)).json();
-    expect(ctx.text).toContain("Deferred tasks — exclude from daily plans (2)");
-    expect(ctx.text.split("Deferred tasks")[0]).not.toContain("Hidden doing step");
+    // The planner's way to change a task's fields: `edit`, with `none` to clear one.
+    expect(await cli("edit", String(todo.id), "--due", "2026-02-01T09:30", "--priority", "2", "--tags", "a,b", "--project", "none", "--title", "Renamed")).toContain("Renamed");
+    const edited = (await request(`/api/todos/${todo.id}`)).todo as Todo;
+    expect(edited).toMatchObject({ title: "Renamed", due: "2026-02-01T09:30", priority: 2, tags: ["a", "b"], project: null });
+    expect((await request(`/api/todos/${todo.id}`)).events[0].data.source).toBe("cli");
+    await cli("edit", String(todo.id), "--due", "none", "--tags", "none");
+    expect((await request(`/api/todos/${todo.id}`)).todo).toMatchObject({ due: null, tags: [] });
+    const bare = Bun.spawn(["bun", "src/cli.ts", "edit", String(todo.id)], { env: { ...process.env, TODO_URL: url }, stdout: "pipe", stderr: "pipe" });
+    expect(await bare.exited).toBe(1);
+    // Several tasks in one call with the list inline: no file, no pipe, so the planner's one allowed command covers it.
+    const inline = await cli("add", "--drafts", JSON.stringify([{ title: "Inline a" }, { title: "Inline b", due: "2026-03-01" }]));
+    expect(inline).toContain("Inline a");
+    expect(inline).toContain("Inline b");
   } finally { server.stop(true); db.close(); }
 });

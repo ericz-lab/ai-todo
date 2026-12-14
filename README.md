@@ -1,22 +1,24 @@
 # Todo · AI 待办
 
-A todo list with an AI entry. Write what you have to do in one breath and the AI turns it into tasks with dates, priorities and tags; hand a task to the AI and it does what a model with the web can honestly do (research, draft, plan) and lists what is left for you; the chat rail reads the whole list and edits it on request.
+A todo list with an AI entry. Write what you have to do in one breath and the AI turns it into tasks with dates, priorities and tags; hand a task to the AI and it does what a model with the web can honestly do (research, draft, plan) and lists what is left for you; the assistant in the AI column changes the list on request and plans the day.
 
-> **Works best with [ai-space](https://github.com/ericz-lab/ai-space) · 配合 ai-space 使用效果更佳.** Todo is an ai-space app: every AI feature (drafting tasks, the chat, **执行**) runs through the space's model service, and the space also gives it the panel card, notifications, image storage, nightly backups and the lists of your other machines. On its own (`bun src/index.ts`) the list, the CLI and the API work; the AI features answer 502.
+> **Works best with [ai-space](https://github.com/ericz-lab/ai-space) · 配合 ai-space 使用效果更佳.** Todo is an ai-space app: every AI feature (the assistant, parsing, **执行**) runs through the space, which also gives it the panel card, notifications, image storage, nightly backups and the lists of your other machines. On its own (`bun src/index.ts`) the list, the CLI and the API work; the AI column says the assistant did not load and the other AI features answer 502.
 
 ## Use
 
-One AI box at the top, three uses:
+The AI column (AI 助手) is ai-space's assistant with the app's `planner` agent (ai-space `docs/assistant.md`). The agent changes the list itself through the CLI, and the list shows its changes within seconds, no reload. Three uses:
 
-- **Add**: write what you have to do in one breath ("明天下午三点前发周报，周五订机票 #出差"). The AI answers with drafts, dates resolved; check them, fix one if you must, `加入清单`.
-- **Change**: "把明天的都推到周五", "3 完成了", "把年终总结拆成三步". The AI edits the list and the answer shows what changed; a split becomes subtasks of the task.
-- **Ask**: "今天先做什么", "这周压着什么". Presets above the box: 今日计划, 整理优先级, 拆分任务, 一周回顾.
+- **Add**: write what you have to do in one breath ("明天下午三点前发周报，周五订机票 #出差"). The planner adds the tasks with the dates resolved. They show under its reply as a card with Undo.
+- **Change**: "把明天的都推到周五", "3 完成了", "把年终总结拆成三步". The planner edits the list and says what it changed; a split becomes subtasks of the task. It asks first when the request is unclear or touches many tasks.
+- **Ask**: "今天先做什么", "这周压着什么". Presets under the box: 记成任务, 改清单, 排今天.
+
+The first message of a conversation tells the planner what is on screen: the view and its filters, the tasks shown (id and title, at most 20) and the task open in the detail. No notes, plans or records go with it; the planner reads those through the CLI. Text you select in the list or the detail is offered as a chip you can attach. The assistant runs on the machine picked in its own menu (machine · runtime · tier), and its CLI changes that machine's list. When there is more than one machine, the line under the column's title names it, in amber when it is not the list shown.
 
 On a task, `✦ 执行` (or the button in its detail) hands it to a full-mode agent run through ai-space's model service (`mode: "full"`: the CLI with its native tools and context), on opus by default (`claude/intermediate`; `TODO_EXECUTE_MODEL` picks another `<runtime>/<tier>` or model). The button opens a dialog first: what the run does (仅调研, research only, or 写代码, write code) and its permission mode (只读 read only, 可改文件 edit files, 全部权限 full permission: the agent writes files and runs any command without asking). The dialog also picks the model, from the ones the task's machine can run it on (its default first). Research starts on read only and code on full permission; the choice per kind is remembered in the browser. A call that names no permission (the CLI, another app) is read-only for research and otherwise uses `TODO_EXECUTE_PERMISSION` (default `bypassPermissions`; `acceptEdits`, `plan`, or `default` for the runtime's read-only headless tier). It is not a chat: the agent works the task and its report streams in, is kept as a run under the task, and survives closing the page.
 
 Views: 今天 (doing, overdue, due today), 即将, 全部, 验收, 暂不处理, 已完成 (50 at a time, newest finished first, **加载更多** for the rest; search runs on the server); filter by project or tag on the left. Click a task for its detail: fields autosave; subtasks, operation records, runs and history are under it.
 
-Subtasks: a task can have steps, one level deep. They sit indented under their task in the list, which shows `☑ done/total`; each is a full todo (due, execute, history). Add them in the detail (they keep the task's project and tags), from the chat ("拆成三步"), or with `--parent`. Finishing a task finishes its open steps; deleting it deletes them. `︿` folds the AI box.
+Subtasks: a task can have steps, one level deep. They sit indented under their task in the list, which shows `☑ done/total`; each is a full todo (due, execute, history). Add them in the detail (they keep the task's project and tags), from the assistant ("拆成三步"), or with `--parent`. Finishing a task finishes its open steps; deleting it deletes them.
 
 The `todo` skill ships with the app: ai-space links it into the workspace, so any agent session there ("记一下明天要交报告", "今天要做什么") reaches the same list through the CLI.
 
@@ -51,7 +53,7 @@ bun src/cli.ts plan-history 3 [--version 1]
 ```
 
 - `PUT /api/todos/:id/plan { content, source, expectedVersion?, session? }` answers `{ ok, todo, planMeta }`, or 409 `{ conflict, plan, planVersion }` when `expectedVersion` is not the current version. `GET /api/todos/:id/plan/versions[?version=n]` lists the versions or answers one in full. `POST /api/todos` accepts `plan` as the first version.
-- Chat: `{ "op": "plan", "id": 3, "content": "…", "expectedVersion": 2 }`. The executor reads the plan.
+- The planner: `plan <id> --set <text> --expect <version>`. The executor reads the plan.
 - Other apps: the `plan` capability writes it, `task` reads it in full, `list` answers a 300-character `planExcerpt` unless `plan: true`.
 - `bun src/migrate-plans.ts [--dry-run] [--db path]` copies, once, the newest `## AI 评估` record of every task without a plan into plan v1 (source `ai`, the record id in the event); the records stay and a rerun changes nothing.
 
@@ -72,11 +74,11 @@ bun src/cli.ts show 3                    # includes recent records
 - `POST /api/todos/:id/records` also accepts multipart fields `content`, `source`, and repeated `images` files. The returned record includes `attachments` (`key`, `name`, `mime`, `size`); images are served through `GET /blobs/<key>`. Failed appends clean up staged images.
 - `GET /api/todos/:id/records?before=<record-id>` returns `{ ok, records, recordsNextBefore }`, newest first, at most 50 entries.
 - `GET /api/todos/:id` includes the first page as `records` and `recordsNextBefore`.
-- Chat can append with `{ "op": "record", "id": 3, "content": "..." }`. Chat context includes excerpts of the latest three records per displayed todo; execution includes up to five recent records. Use the detail or CLI for the full history.
+- The planner appends with `record <id> <content>` and reads them with `show` or `records`. Execution includes up to five recent records. Use the detail or CLI for the full history.
 
 Another app reads the list through ai-space's bus (`POST /api/call/ai-todo/<capability>`): `list` answers tasks with their newest records (`{ status?, q?, tag?, project?, limit?, records? }`) and `task` one task in full (`{ id }`), both without changing anything. product-desk's board shows the specs this way.
 
-`PATCH /api/todos/:id/records/:rid { content, source, expectedRevision? }` edits one (409 when edited meanwhile), `GET /api/todos/:id/records/:rid/revisions` lists its revisions, `bun src/cli.ts record-edit <id> <rid> <content>` from the shell, `{ "op": "edit-record", "id": 3, "recordId": 12, "content": "…" }` from chat. There is no delete. Each append or edit and its audit event are committed together. A POST is one new entry; callers should check recent records before retrying after an uncertain network response.
+`PATCH /api/todos/:id/records/:rid { content, source, expectedRevision? }` edits one (409 when edited meanwhile), `GET /api/todos/:id/records/:rid/revisions` lists its revisions, `bun src/cli.ts record-edit <id> <rid> <content>` from the shell or the planner. There is no delete. Each append or edit and its audit event are committed together. A POST is one new entry; callers should check recent records before retrying after an uncertain network response.
 
 ## Install
 
@@ -87,7 +89,7 @@ space app install ai-todo            # the signed package
 space app install ai-todo --source   # cloned to <workspace>/app-src/ai-todo and built on your machine
 ```
 
-The list, its records, plans and pictures work without the internet. Parsing, the AI panel and executions need a model configured in the Space (an execution needs a signed-in Claude Code or Codex runtime there); set `TODO_EXECUTE_MODEL` and other settings in `<workspace>/data/ai-todo/.env`.
+The list, its records, plans and pictures work without the internet. Parsing, the assistant and executions need a model configured in the Space (an execution needs a signed-in Claude Code or Codex runtime there); set `TODO_EXECUTE_MODEL` and other settings in `<workspace>/data/ai-todo/.env`.
 
 ## Run locally
 
@@ -98,7 +100,7 @@ PORT=8970 bun src/index.ts
 curl -s http://127.0.0.1:8970/healthz
 ```
 
-Without `SPACE_API_URL` and `SPACE_APP_TOKEN` the list works and every AI feature answers 502. Inside an ai-space workspace both come from `<workspace>/data/ai-todo/space.env`, with `DATABASE_URL`.
+Without `SPACE_API_URL` and `SPACE_APP_TOKEN` the list works and parsing and execution answer 502. The assistant needs ai-space's router in front of the page (`/_space/assistant*` on the app's hostname); on the app's own port the AI column says it did not load. Inside an ai-space workspace both come from `<workspace>/data/ai-todo/space.env`, with `DATABASE_URL`.
 
 CLI over the running service (also what the `planner` agent uses):
 
@@ -106,7 +108,8 @@ CLI over the running service (also what the `planner` agent uses):
 bun src/cli.ts list [--all|--done|--review|--deferred] [--q text] [--tag t] [--project p]
 bun src/cli.ts add "订机票" --due 2026-09-26 --priority 2 --tags 出差
 bun src/cli.ts add "订酒店" --parent 3                 # a subtask of #3
-echo '[{"title":"订机票"},{"title":"订酒店"}]' | bun src/cli.ts add --drafts -   # several at once
+bun src/cli.ts add --drafts '[{"title":"订机票"},{"title":"订酒店"}]'   # several at once (or a file, or - for stdin)
+bun src/cli.ts edit 3 --due 2026-09-27 --priority 3 --tags none   # change fields; none clears one
 bun src/cli.ts move 5 3 | move 5 none                 # make #5 a subtask of #3, or take it out
 bun src/cli.ts done 3 | start 3 | reopen 3 | rm 3 | show 3
 bun src/cli.ts review 3 | accept 3 | reject 3 "缺少截图"   # 验收: hand over, accept, send back with a reason
@@ -118,8 +121,8 @@ bun src/cli.ts sweep [on|off] [--every 4|8|24] | sweep run   # the scheduled swe
 ## Several machines
 
 Install it on every machine that should keep its own list. On the hub (the space that has the others as
-peers) the sidebar gains a 机器 section: pick a machine to see and change its list, run its tasks and talk
-to the AI about it. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
+peers) the sidebar gains a 机器 section: pick a machine to see and change its list and run its tasks. The
+assistant keeps its own machine (its menu); pick the same machine there to have it change that list. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
 
 ## Deploy
 
@@ -131,7 +134,7 @@ All AI features inherit the default model selected in ai-space Settings. Legacy 
 
 ## Review (验收)
 
-Finished work waits for the person instead of closing itself. A successful **AI 执行** of an open or doing task moves it to **验收** (`TODO_AUTO_REVIEW=0` keeps the status); an agent working from the terminal ends with `review <id>`, the chat with `op: review`, the detail with **提交验收**. The sidebar's **验收** view (`/?view=review`, its count always shown) lists them; the row and the detail offer **通过** (done, with its unfinished subtasks) and **退回**, which asks for a reason: the reason becomes an operation record (`验收不通过：…`, so the next execution and the chat see it), the task goes back to doing and the history keeps a `review-rejected` line. Tasks in review leave the active list, Today and AI daily plans; the chat sees them under "Awaiting your acceptance", the panel card (Todo · Review) counts and lists them, links the view, and accepts one with its check. Entering review sends one notification through ai-space (`notify` in `space.yaml`, ai-space `docs/notify.md`); without a configured channel it is recorded and skipped. API: `POST /api/todos/:id/review { verdict: "accept" | "reject", reason? }` (409 when the task is not in review).
+Finished work waits for the person instead of closing itself. A successful **AI 执行** of an open or doing task moves it to **验收** (`TODO_AUTO_REVIEW=0` keeps the status); an agent (the planner too) ends with `review <id>`, the detail with **提交验收**. The sidebar's **验收** view (`/?view=review`, its count always shown) lists them; the row and the detail offer **通过** (done, with its unfinished subtasks) and **退回**, which asks for a reason: the reason becomes an operation record (`验收不通过：…`, so the next execution and the planner see it), the task goes back to doing and the history keeps a `review-rejected` line. Tasks in review leave the active list, Today and AI daily plans; the planner lists them apart (`list --review`), the panel card (Todo · Review) counts and lists them, links the view, and accepts one with its check. Entering review sends one notification through ai-space (`notify` in `space.yaml`, ai-space `docs/notify.md`); without a configured channel it is recorded and skipped. API: `POST /api/todos/:id/review { verdict: "accept" | "reject", reason? }` (409 when the task is not in review).
 
 ## Deferred tasks
 
@@ -141,7 +144,7 @@ Deferred tasks retain dates, notes, records and execution history, but leave Tod
 
 Deferring a parent hides its active children from daily lists and AI plans without changing their stored statuses. Reopening the parent reveals those children again; independently deferred children stay deferred. A child can be deferred on its own. Completing a parent completes all unfinished children, including deferred ones, with individual history events.
 
-CLI: `bun src/cli.ts defer <id>`, `list --deferred`, and `reopen <id>`. API: `PATCH /api/todos/:id` with `{ "status": "deferred" }` or `{ "status": "open" }`; `GET /api/todos?status=deferred` lists explicitly deferred tasks. Chat supports `op: defer` and `op: reopen`; deferred tasks and children hidden by their parent are supplied separately from active tasks and excluded from daily plans by default. Existing databases accept the new text status without a schema migration.
+CLI: `bun src/cli.ts defer <id>`, `list --deferred`, and `reopen <id>`. API: `PATCH /api/todos/:id` with `{ "status": "deferred" }` or `{ "status": "open" }`; `GET /api/todos?status=deferred` lists explicitly deferred tasks. The planner uses the same `defer` and `reopen`, and leaves deferred tasks and children hidden by their parent out of daily plans unless asked. Existing databases accept the new text status without a schema migration.
 
 Image storage follows ai-notes and trade-journal: `BLOB_URL=s3://bucket/prefix/` uses Bun’s S3 client with `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_ENDPOINT` and optional `S3_REGION`; `file:///absolute/path` uses a local directory. Without `BLOB_URL`, files go under `<SPACE_APP_DATA_DIR or data>/blobs`. The manifest requests `storage.blobs: s3` from Space. Only metadata is stored in SQLite; buckets stay private and the app streams images. Records and images are retained for audit after task deletion, but their URLs become unavailable. AI context currently includes record text only, not image contents.
 

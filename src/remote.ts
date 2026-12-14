@@ -8,8 +8,8 @@
  * The bus carries only the body and its content type, and buffers the answer, so the method, path
  * and body (base64, so a multipart upload survives) travel in a JSON envelope, and the answer comes
  * back whole: status, content type and bytes (an image too). Streams do not cross: an execution on
- * a peer is started detached (`?detach=1`) and followed with `GET /api/runs/:id`; the AI panel's
- * chat runs on the hub and only its context and actions go to the machine.
+ * a peer is started detached (`?detach=1`) and followed with `GET /api/runs/:id`. The assistant does
+ * not come this way: it runs the planner on the machine picked in its own menu, through ai-space.
  */
 
 export const CAPABILITY = "ops";
@@ -19,9 +19,10 @@ export const MAX_FORWARD_BYTES = 2_900_000;
 
 type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
 
-/** The page's routes a remote request may reach. Not the chat proxy, the run stream, the bus capabilities or this module's own. */
+/** The page's routes a remote request may reach. Not the run stream, the bus capabilities or this module's own. */
 const ROUTES: [Method[], RegExp][] = [
   [["GET"], /^\/api\/widget$/],
+  [["GET"], /^\/api\/changes$/],
   [["GET", "POST"], /^\/api\/todos$/],
   [["POST"], /^\/api\/todos\/bulk$/],
   [["POST"], /^\/api\/todos\/reorder$/],
@@ -38,8 +39,7 @@ const ROUTES: [Method[], RegExp][] = [
   [["GET"], /^\/api\/execute\/models$/],
   [["GET", "PATCH"], /^\/api\/sweep$/],
   [["POST"], /^\/api\/sweep\/run$/],
-  [["POST"], /^\/api\/ai\/(parse|drafts|apply)$/],
-  [["GET"], /^\/api\/ai\/context$/],
+  [["POST"], /^\/api\/ai\/parse$/],
   [["GET"], /^\/blobs\/[A-Za-z0-9._\/-]+$/],
 ];
 

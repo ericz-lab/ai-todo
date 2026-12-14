@@ -7,7 +7,7 @@ import {
   ConflictError, EDIT_WINDOW_MS, appendRecord, createTodo, editRecord, getPlanVersion, getTodo, listEvents, listPlanVersions, listRecordRevisions, listRecords, listTodos, openDb, setPlan,
 } from "./db.ts";
 import { createServer } from "./index.ts";
-import { chatContext, cleanAction, executePrompt, PLAN_PROMPT_CHARS } from "./ai.ts";
+import { executePrompt, PLAN_PROMPT_CHARS } from "./ai.ts";
 import { migratePlans } from "./migrate-plans.ts";
 
 describe("plans", () => {
@@ -150,7 +150,7 @@ describe("migration on open", () => {
 });
 
 describe("plan and record-edit API", () => {
-  test("routes, conflicts, capabilities, chat operations and the CLI", async () => {
+  test("routes, conflicts, capabilities and the CLI", async () => {
     const db = openDb(":memory:");
     const { server } = createServer({ db, port: 0, web: false });
     const base = `http://127.0.0.1:${server.port}`;
@@ -222,15 +222,13 @@ describe("plan and record-edit API", () => {
       expect((await call("POST", "/api/capabilities/plan", { id, content: "x", expectedVersion: 1 })).status).toBe(409);
       expect((await call("POST", "/api/capabilities/plan", { id: 9999, content: "x" })).status).toBe(404);
 
-      // Chat operations.
-      const applied = await call("POST", "/api/ai/apply", { actions: [
-        { op: "plan", id, content: "## chat plan", expectedVersion: 5 },
-        { op: "plan", id, content: "## stale", expectedVersion: 1 },
-        { op: "edit-record", id, recordId: rid, content: "Acceptance: 4 of 5 pass" },
-        { op: "edit-record", id, recordId: 9999, content: "nothing" },
-        { op: "update", id, title: "With plan (renamed)", plan: "## via update" },
-      ] });
-      expect(applied.body.results.map((r: { ok: boolean }) => r.ok)).toEqual([true, false, true, false, true]);
+      // The routes the CLI uses: a plan on the version read, a stale one refused, a record corrected, a rename.
+      expect((await call("PUT", `/api/todos/${id}/plan`, { content: "## chat plan", expectedVersion: 5, source: "cli" })).body.todo.planVersion).toBe(6);
+      expect((await call("PUT", `/api/todos/${id}/plan`, { content: "## stale", expectedVersion: 1, source: "cli" })).status).toBe(409);
+      expect((await call("PATCH", `/api/todos/${id}/records/${rid}`, { content: "Acceptance: 4 of 5 pass", source: "cli" })).body.record.revision).toBe(2);
+      expect((await call("PATCH", `/api/todos/${id}/records/9999`, { content: "nothing", source: "cli" })).status).toBe(404);
+      await call("PATCH", `/api/todos/${id}`, { title: "With plan (renamed)", source: "cli" });
+      await call("PUT", `/api/todos/${id}/plan`, { content: "## via update", source: "cli" });
       expect(getTodo(db, id)).toMatchObject({ title: "With plan (renamed)", plan: "## via update", planVersion: 7 });
       expect(listRecords(db, id)[0]).toMatchObject({ content: "Acceptance: 4 of 5 pass", revision: 2 });
 
@@ -269,20 +267,6 @@ describe("plans in the AI paths", () => {
     expect(prompt.indexOf("Notes from the person")).toBeLessThan(prompt.indexOf("Plan (v4"));
     expect(prompt).toContain("Its plan (excerpt): " + "Q".repeat(1000) + "\n[… cut at 1000 of 1500 characters]");
     expect(executePrompt({ ...base }, { now: new Date(), timezone: "UTC", lang: "zh" })).not.toContain("Plan (");
-  });
-  test("the chat sees an excerpt with the version and can write plans and edit records", () => {
-    const ctx = chatContext([{ ...base, plan: "第一步\n\n" + "x".repeat(300), planVersion: 2 }], { now: new Date(), timezone: "UTC", lang: "zh" });
-    const line = ctx.text.split("\n").find((l) => l.includes("plan (v2"))!;
-    expect(line).toContain("plan (v2, excerpt; full text via the task's detail): 第一步 x");
-    expect(line.length).toBeLessThan(300);
-    expect(ctx.system).toContain('"op":"plan"');
-    expect(ctx.system).toContain('"op":"edit-record"');
-    expect(cleanAction({ op: "plan", id: 1, content: " ## p " })).toEqual({ op: "plan", id: 1, content: "## p" });
-    expect(cleanAction({ op: "plan", id: 1, content: "", expectedVersion: 0 })).toEqual({ op: "plan", id: 1, content: "", expectedVersion: 0 });
-    expect(cleanAction({ op: "edit-record", id: 1, recordId: 2, content: "fixed" })).toEqual({ op: "edit-record", id: 1, recordId: 2, content: "fixed" });
-    expect(cleanAction({ op: "update", id: 1, plan: "p" })).toEqual({ op: "update", id: 1, plan: "p" });
-    for (const bad of [{ op: "plan", id: 1 }, { op: "plan", id: 1, content: "x".repeat(50_001) }, { op: "plan", id: 1, content: "x", expectedVersion: -1 },
-      { op: "edit-record", id: 1, content: "x" }, { op: "edit-record", id: 1, recordId: 2, content: "" }, { op: "rewrite", id: 1 }]) expect(() => cleanAction(bad)).toThrow();
   });
 });
 

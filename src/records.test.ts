@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendRecord, createTodo, deleteTodo, getTodo, listEvents, listRecords, openDb, updateTodo } from "./db.ts";
 import { createServer } from "./index.ts";
-import { cleanAction, executePrompt } from "./ai.ts";
+import { executePrompt } from "./ai.ts";
 import type { OperationRecord } from "./types.ts";
 
 describe("operation records", () => {
@@ -81,9 +81,7 @@ describe("operation records", () => {
       expect((await fetch(`${base}${path}?before=no`)).status).toBe(400);
       expect((await post("/api/todos/9999/records", { content: "orphan" })).status).toBe(404);
       expect((await fetch(`${base}/api/todos/9999/records`)).status).toBe(404);
-      const action = cleanAction({ op: "record", id: todo.id, content: "Verified through chat" });
-      const applied = await (await post("/api/ai/apply", { actions: [action] })).json();
-      expect(applied.results[0].ok).toBe(true);
+      expect((await post(path, { content: "Verified through chat", source: "chat" })).status).toBe(201);
       expect(listRecords(db, todo.id, 1)[0]).toMatchObject({ content: "Verified through chat", source: "chat" });
       const cli = Bun.spawn(["bun", "src/cli.ts", "record", String(todo.id), "Verified through CLI"], { env: { ...process.env, TODO_URL: base }, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, code] = await Promise.all([new Response(cli.stdout).text(), new Response(cli.stderr).text(), cli.exited]);
@@ -92,12 +90,8 @@ describe("operation records", () => {
       const detail = await (await fetch(`${base}/api/todos/${todo.id}`)).json();
       expect(detail.records[0].content).toBe("Verified through CLI");
       expect(detail.todo.notes).toBe("Keep notes");
-      const context = await (await fetch(`${base}/api/ai/context`)).json();
-      expect(context.text).toContain("Verified through CLI");
-      expect(context.system).toContain('"op":"record"');
       const prompt = executePrompt(todo, { now: new Date(), timezone: "UTC", lang: "en", records: listRecords(db, todo.id, 5) });
       expect(prompt).toContain("Verified through chat");
-      expect(() => cleanAction({ op: "record", id: todo.id, content: "" })).toThrow();
     } finally { server.stop(true); db.close(); }
   });
 });

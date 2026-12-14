@@ -3,11 +3,11 @@
  * only, answer GET /healthz with 200, log to stdout, exit on SIGTERM within 10 seconds.
  *
  * Routes: the page (/), todos (/api/todos…), the AI entry (/api/ai/parse: free text to drafts;
- * /api/todos/:id/execute: one todo carried out by a full-mode agent run, streamed and stored as a run;
- * /api/ai/context, /api/ai/drafts + /api/ai/apply: the chat's context, the drafts and the
- * operations an answer carries),
- * the panel widget (/api/widget), and a proxy of /space/chat/* to ai-space's chat service
- * with the app token, which is where the conversations live and where the chat widget comes from.
+ * /api/todos/:id/execute: one todo carried out by a full-mode agent run, streamed and stored as a run),
+ * the list's change mark (/api/changes, which the page polls to show changes made elsewhere, the
+ * assistant's planner among them) and the panel widget (/api/widget). The page's assistant is
+ * ai-space's (`/_space/assistant*`, served by the Space on this app's origin); it talks to the
+ * planner agent, which changes the list through the CLI.
  */
 import type { Database } from "bun:sqlite";
 import { KEY_RE, mimeOfKey, newKey, openStore, sniffImage, type BlobStore } from "./blobs.ts";
@@ -16,16 +16,16 @@ import { callerAllowed, envelopeOf, forwarder, machineFinder, MAX_FORWARD_BYTES,
 import { transferTodo, type MachineCall } from "./transfer.ts";
 import index from "../web/index.html";
 import {
-  chatContext, draftsFromAnswer, executeAgentPrompt, executePrompt, extractActions, extractDrafts, modelClient, PARSE_SYSTEM, parsePrompt,
+  draftsFromAnswer, executeAgentPrompt, executePrompt, modelClient, PARSE_SYSTEM, parsePrompt,
   EXECUTE_KINDS, EXECUTE_PERMISSIONS, type ExecuteKind, type ExecutePermission, type ModelClient,
 } from "./ai.ts";
 import { appZone, config, databasePath } from "./config.ts";
 import {
   appendRecord, listRecords, abandonRuns, addEvent, cleanDraft, cleanParent, cleanRecordTime, ConflictError, countTodos, createRun, createTodo, cursorOf, deleteTodo, editRecord, finishRun, getPlanVersion, getRun, getTodo,
-  listEvents, listPlanVersions, listRecordRevisions, listRuns, listSubtasks, listTodos, listTodoSummaries, openDb, projectCounts, reorderTodos, reviewTodo, runningRun, setPlan, statusCounts, tagCounts, undoTodos, updateTodo,
+  changeMark, listEvents, listPlanVersions, listRecordRevisions, listRuns, listSubtasks, listTodos, listTodoSummaries, openDb, projectCounts, reorderTodos, reviewTodo, runningRun, setPlan, statusCounts, tagCounts, undoTodos, updateTodo,
 } from "./db.ts";
 import { itemState, type CardItemState } from "./cards.ts";
-import { STATUSES, type Action, type Draft, type Patch, type Run, type Source, type Status, type Todo } from "./types.ts";
+import { STATUSES, type Draft, type Patch, type Run, type Source, type Status, type Todo } from "./types.ts";
 import { completionsByDay, widgetAction, widgetPayload } from "./widget.ts";
 import { createSweeper, listSweeps, SWEEP_MAX_RUNS, type SweepTrigger } from "./sweep.ts";
 
@@ -45,7 +45,6 @@ export interface ServerOptions {
   executeModel?: string;
   /** Write tier of an execution (TODO_EXECUTE_PERMISSION); full permission when unset, `default` sends none. */
   executePermission?: string;
-  webTools?: boolean;
   /** A successful execution of an open or doing todo sends it to review (验收); false keeps its status (TODO_AUTO_REVIEW=0). */
   autoReview?: boolean;
   /** How many executions one scheduled sweep starts at most (TODO_SWEEP_MAX_RUNS); SWEEP_MAX_RUNS when unset. */
@@ -60,13 +59,9 @@ export interface ServerOptions {
   forward?: Forward;
 }
 
-/** Request headers a proxied call carries to ai-space, and response headers it brings back; never cookies. */
-const PROXY_REQUEST_HEADERS = ["content-type", "accept", "content-length", "if-none-match"];
-const PROXY_RESPONSE_HEADERS = ["content-type", "cache-control", "etag", "content-length"];
-const WEB_TOOLS = ["WebSearch", "WebFetch"];
 const TZ_RE = /^[A-Za-z_]+(\/[A-Za-z_+-]+)*$/;
 
-/** Answers above this many bytes are gzipped for a caller that accepts it (the done list, the chat context). */
+/** Answers above this many bytes are gzipped for a caller that accepts it (the done list). */
 const GZIP_MIN_BYTES = 8 * 1024;
 /**
  * A JSON answer. With `req`, a large one is gzipped when the caller's Accept-Encoding allows it: the
@@ -142,7 +137,6 @@ export function createServer(opts: ServerOptions) {
   const sweepMaxRuns = opts.sweepMaxRuns ?? SWEEP_MAX_RUNS;
   if (!Number.isInteger(sweepMaxRuns) || sweepMaxRuns < 0 || sweepMaxRuns > 50) throw new Error(`TODO_SWEEP_MAX_RUNS must be 0..50, got ${sweepMaxRuns}`);
   const autoReview = opts.autoReview ?? true;
-  const tools = (opts.webTools ?? true) ? WEB_TOOLS : [];
   const model: ModelClient | null = spaceApiUrl && spaceAppToken ? modelClient(spaceApiUrl, spaceAppToken) : null;
   const live = new Map<number, Live>();
 
@@ -399,54 +393,6 @@ export function createServer(opts: ServerOptions) {
     const run = getRun(db, id);
     if (!run) return fail("no such run", 404);
     return json({ ok: true, run, text: run.output, done: run.status === "running" ? null : { ok: run.status === "ok", run, ...(run.error ? { error: run.error } : {}) } });
-  };
-
-  const apply = (actions: Action[], src: Source) => {
-    const results: { op: string; id?: number; ok: boolean; error?: string; todo?: Todo | null }[] = [];
-    for (const a of actions) {
-      try {
-        if (a.op === "add") { const { op: _o, ...draft } = a; results.push({ op: a.op, ok: true, todo: createTodo(db, draft, src) }); continue; }
-        const before = getTodo(db, a.id);
-        if (!before) { results.push({ op: a.op, id: a.id, ok: false, error: "no such todo" }); continue; }
-        if (a.op === "record") { appendRecord(db, a.id, a.content, src); results.push({ op: a.op, id: a.id, ok: true, todo: getTodo(db, a.id) }); continue; }
-        if (a.op === "plan") { results.push({ op: a.op, id: a.id, ok: true, todo: setPlan(db, a.id, a.content, src, { expectedVersion: a.expectedVersion })!.todo }); continue; }
-        if (a.op === "edit-record") {
-          const r = editRecord(db, a.id, a.recordId, a.content, src);
-          results.push(r ? { op: a.op, id: a.id, ok: true, todo: getTodo(db, a.id) } : { op: a.op, id: a.id, ok: false, error: `no record #${a.recordId} on this todo` });
-          continue;
-        }
-        if (a.op === "delete") { deleteTodo(db, a.id, src); results.push({ op: a.op, id: a.id, ok: true }); continue; }
-        // Accepting is `accept`, or `done` on a todo in review; a rejection carries its reason.
-        if (a.op === "reject" || a.op === "accept" || (a.op === "done" && before.status === "review")) {
-          results.push({ op: a.op, id: a.id, ok: true, todo: reviewTodo(db, a.id, a.op === "reject" ? "reject" : "accept", a.op === "reject" ? a.reason : undefined, src) });
-          continue;
-        }
-        if (a.op === "update" && a.plan !== undefined) setPlan(db, a.id, a.plan, src);
-        const patch = a.op === "update" ? (({ op: _o, id: _i, plan: _p, ...rest }) => rest)(a)
-          : a.op === "defer" ? { status: "deferred" as const } : a.op === "done" ? { status: "done" as const } : a.op === "start" ? { status: "doing" as const } : a.op === "review" ? { status: "review" as const } : { status: "open" as const };
-        results.push({ op: a.op, id: a.id, ok: true, todo: changeTodo(a.id, patch, src) });
-      } catch (e) {
-        results.push({ op: a.op, id: "id" in a ? a.id : undefined, ok: false, error: (e as Error).message });
-      }
-    }
-    return results;
-  };
-
-  /** One call to ai-space's chat service on the app's behalf: `/space/chat/<rest>` → `/api/chat/<rest>`, streaming both ways. */
-  const proxyChat = async (req: Request, rest: string): Promise<Response> => {
-    if (!spaceApiUrl || !spaceAppToken) return fail("the chat service is not configured (SPACE_API_URL, SPACE_APP_TOKEN)", 502);
-    const headers = new Headers({ authorization: `Bearer ${spaceAppToken}` });
-    for (const h of PROXY_REQUEST_HEADERS) if (req.headers.has(h)) headers.set(h, req.headers.get(h)!);
-    let up: Response;
-    try {
-      // Bun drops a connection idle for five minutes; a turn may stay quiet longer while the model thinks.
-      up = await fetch(`${spaceApiUrl}/api/chat/${rest}`, { method: req.method, headers, body: req.body, signal: req.signal, timeout: false } as RequestInit);
-    } catch (e) {
-      return fail(`ai-space unreachable: ${(e as Error).message}`, 502);
-    }
-    const out = new Headers();
-    for (const h of PROXY_RESPONSE_HEADERS) if (up.headers.has(h)) out.set(h, up.headers.get(h)!);
-    return new Response(up.body, { status: up.status, headers: out });
   };
 
   const widget = () => widgetPayload(db, { now: now(), timezone: defaultTz, publicBase });
@@ -858,42 +804,8 @@ export function createServer(opts: ServerOptions) {
       },
 
       "/api/ai/parse": { POST: parse },
-      "/api/ai/context": {
-        GET: (req) => {
-          const u = new URL(req.url);
-          const todos = listTodos(db, { status: "all", limit: 300 });
-          // The list cap must not hide a deferred parent and make its children look active.
-          const ids = new Set(todos.map((t) => t.id));
-          for (const t of [...todos]) if (t.parentId !== null && !ids.has(t.parentId)) {
-            const parent = getTodo(db, t.parentId);
-            if (parent) { todos.push(parent); ids.add(parent.id); }
-          }
-          const records = Object.fromEntries(todos.map((t) => [t.id, listRecords(db, t.id, 3)]));
-          const ctx = chatContext(todos, { now: now(), timezone: tz(u.searchParams.get("timezone")), lang: langOf(u.searchParams.get("lang")), records });
-          return json({ ok: true, ...ctx, tools, timeoutMs: 300_000 }, 200, req);
-        },
-      },
-      // The drafts in a chat answer, cleaned, for the page to preview; adding them is POST /api/todos/bulk.
-      "/api/ai/drafts": {
-        POST: async (req) => {
-          const b = await body(req);
-          if (typeof b.text !== "string") return fail("text is required");
-          return json({ ok: true, ...extractDrafts(b.text) });
-        },
-      },
-      "/api/ai/apply": {
-        POST: async (req) => {
-          const b = await body(req);
-          const src = source(b.source ?? "chat");
-          let actions: Action[]; let rejected = 0;
-          if (typeof b.text === "string") ({ actions, rejected } = extractActions(b.text));
-          else if (Array.isArray(b.actions)) ({ actions, rejected } = extractActions("```todo-actions\n" + JSON.stringify(b.actions) + "\n```"));
-          else return fail("actions or text is required");
-          const results = apply(actions, src);
-          if (results.length) log(`apply (${src}): ${results.filter((r) => r.ok).length}/${results.length} ok, ${rejected} rejected`);
-          return json({ ok: true, results, rejected });
-        },
-      },
+      // A mark that moves whenever the list, a record or a plan changes (src/db.ts `changeMark`): the page polls it.
+      "/api/changes": { GET: () => json({ ok: true, mark: changeMark(db) }) },
     },
     fetch: async (req) => {
       const url = new URL(req.url);
@@ -907,7 +819,6 @@ export function createServer(opts: ServerOptions) {
         const stream = await blobs.stream(key);
         return stream ? new Response(stream, { headers: { "content-type": mimeOfKey(key), "x-content-type-options": "nosniff", "cache-control": "private, max-age=3600" } }) : fail("not found", 404);
       }
-      if (url.pathname.startsWith("/space/chat/")) return proxyChat(req, url.pathname.slice("/space/chat/".length) + url.search);
       // A bundled release (`bun run build`) serves its hashed pictures from beside the bundle; from source they are routes of the page.
       if (req.method === "GET" && /^\/[A-Za-z0-9_-]+-[a-z0-9]{8}\.(png|svg|webp|ico|jpg)$/.test(url.pathname)) {
         const file = Bun.file(Bun.fileURLToPath(new URL(`.${url.pathname}`, import.meta.url)));
@@ -933,7 +844,7 @@ if (import.meta.main) {
   const { server } = createServer({
     machine, machines, forward,
     db, port: config.port, publicBase: config.publicBase, spaceApiUrl: config.spaceApiUrl, spaceAppToken: config.spaceAppToken,
-    timezone: config.timezone, lang: config.lang, executeTimeoutMs: config.executeTimeoutSec * 1000, executeModel: config.executeModel, executePermission: config.executePermission, webTools: config.web, autoReview: config.autoReview,
+    timezone: config.timezone, lang: config.lang, executeTimeoutMs: config.executeTimeoutSec * 1000, executeModel: config.executeModel, executePermission: config.executePermission, autoReview: config.autoReview,
     sweepMaxRuns: config.sweepMaxRuns, sweepPermission: config.sweepPermission,
   });
   log(`listening on http://127.0.0.1:${server.port} (db ${databasePath()}, ai ${config.spaceApiUrl ? "on" : "off"})`);

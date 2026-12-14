@@ -8,12 +8,14 @@
  *   bun src/cli.ts plan-history <id> [--version n]                the plan's versions, or one in full
  *   bun src/cli.ts show <id>
  *   bun src/cli.ts add <title> [--due YYYY-MM-DD[THH:MM]] [--priority 0-3] [--tags a,b] [--project p] [--notes text] [--parent id]
- *   bun src/cli.ts add --drafts <file|-> [--parent id]   several at once, all or nothing: a JSON list of { title, due?, priority?, tags?, project?, notes? }
+ *   bun src/cli.ts add --drafts <file|-|json> [--parent id]   several at once, all or nothing: a JSON list of { title, due?, priority?, tags?, project?, notes? }
+ *     (the list itself when the value starts with `[`, so the planner needs no file and no pipe)
  *     Both print the added lines, then a `::space-card` line: the chat shows it as a card with Undo (ai-space docs/chat-cards.md).
  *   bun src/cli.ts done <id> | start <id> | defer <id> | reopen <id> | rm <id>      (done and rm take the subtasks along)
  *   bun src/cli.ts review <id>                   finished work: hand it to the person for acceptance (验收)
  *   bun src/cli.ts accept <id> | reject <id> <reason>   the person's verdict on a task in review
  *   bun src/cli.ts move <id> <parent-id|none>   make it a subtask of another todo, or take it out
+ *   bun src/cli.ts edit <id> [--title t] [--due YYYY-MM-DD[THH:MM]|none] [--priority 0-3] [--tags a,b|none] [--project p|none] [--notes text]
  *   bun src/cli.ts parse <text>         free text -> drafts (printed, not added)
  *   bun src/cli.ts execute <id> [--extra text] [--kind research|code] [--permission p]   hand the todo to the AI, print the result
  *   bun src/cli.ts sweep [on|off] [--every 4|8|24]   the scheduled sweep (定时清理): its switch, interval and last result
@@ -129,7 +131,7 @@ try {
       const parentId = flags.parent ? Number(flags.parent) : null;
       let todos: Todo[];
       if (flags.drafts !== undefined) {
-        const drafts = JSON.parse(await readText(flags.drafts)) as unknown;
+        const drafts = JSON.parse(flags.drafts.trimStart().startsWith("[") ? flags.drafts : await readText(flags.drafts)) as unknown;
         if (!Array.isArray(drafts) || !drafts.length) die("--drafts must be a JSON list of { title, due?, priority?, tags?, project?, notes? }");
         ({ todos } = (await call("/api/todos/bulk", { method: "POST", body: JSON.stringify({ drafts, parentId, source: "cli" }) })) as { todos: Todo[] });
       } else {
@@ -140,6 +142,20 @@ try {
       for (const t of todos) console.log(line(t) + (t.parentId ? ` (subtask of #${t.parentId})` : ""));
       // The chat card of what was just added; outside a chat it is one more line to ignore.
       for (const card of receiptCards(todos, { now: new Date(), timezone: appZone() }, process.env.TODO_LANG)) console.log(cardLine(card));
+      break;
+    }
+    case "edit": {
+      const id = Number(args[0]);
+      const patch: Record<string, unknown> = {};
+      if (flags.title !== undefined) patch.title = flags.title;
+      if (flags.notes !== undefined) patch.notes = flags.notes;
+      if (flags.priority !== undefined) patch.priority = Number(flags.priority);
+      if (flags.due !== undefined) patch.due = flags.due === "none" ? null : flags.due;
+      if (flags.tags !== undefined) patch.tags = flags.tags === "none" ? [] : flags.tags;
+      if (flags.project !== undefined) patch.project = flags.project === "none" ? null : flags.project;
+      if (!Number.isInteger(id) || id <= 0 || !Object.keys(patch).length) die("usage: edit <id> [--title t] [--due YYYY-MM-DD[THH:MM]|none] [--priority 0-3] [--tags a,b|none] [--project p|none] [--notes text]");
+      const { todo } = (await call(`/api/todos/${id}`, { method: "PATCH", body: JSON.stringify({ ...patch, source: "cli" }) })) as { todo: Todo };
+      console.log(line(todo) + (todo.parentId ? ` (subtask of #${todo.parentId})` : ""));
       break;
     }
     case "move": {
@@ -228,7 +244,7 @@ try {
       break;
     }
     default:
-      console.log("usage: list [--all|--done|--review|--deferred] [--q text] [--tag t] [--project p] | show <id> | record <id> <content> | records <id> [--before id] | record-edit <id> <record-id> <content> [--file path] [--expect revision] | plan <id> [--set text | --file path|-] [--expect version] | plan-history <id> [--version n] | add <title> [--due d] [--priority n] [--tags a,b] [--project p] [--notes text] [--parent id] | add --drafts <file|-> [--parent id] | done <id> | start <id> | review <id> | accept <id> | reject <id> <reason> | defer <id> | reopen <id> | rm <id> | move <id> <parent-id|none> | parse <text> | execute <id> [--extra text] [--kind research|code] [--permission default|acceptEdits|bypassPermissions|plan] [--model runtime/tier] | sweep [on|off] [--every 4|8|24] | sweep run");
+      console.log("usage: list [--all|--done|--review|--deferred] [--q text] [--tag t] [--project p] | show <id> | record <id> <content> | records <id> [--before id] | record-edit <id> <record-id> <content> [--file path] [--expect revision] | plan <id> [--set text | --file path|-] [--expect version] | plan-history <id> [--version n] | add <title> [--due d] [--priority n] [--tags a,b] [--project p] [--notes text] [--parent id] | add --drafts <file|-|json> [--parent id] | done <id> | start <id> | review <id> | accept <id> | reject <id> <reason> | defer <id> | reopen <id> | rm <id> | move <id> <parent-id|none> | edit <id> [--title t] [--due d|none] [--priority n] [--tags a,b|none] [--project p|none] [--notes text] | parse <text> | execute <id> [--extra text] [--kind research|code] [--permission default|acceptEdits|bypassPermissions|plan] [--model runtime/tier] | sweep [on|off] [--every 4|8|24] | sweep run");
   }
 } catch (e) {
   die((e as Error).message);
