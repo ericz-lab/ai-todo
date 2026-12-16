@@ -17,6 +17,8 @@
  * go to the machine.
  */
 
+import { gunzipSync } from "node:zlib";
+
 export const CAPABILITY = "ops";
 
 /** What one request may carry through the bus (its limit is 4 MiB, base64 adds a third). */
@@ -48,7 +50,11 @@ const ROUTES: [Method[], RegExp][] = [
   [["GET"], /^\/blobs\/[A-Za-z0-9._\/-]+$/],
 ];
 
-export interface Envelope { method: Method; path: string; contentType?: string; body64?: string }
+/**
+ * One request for another machine. `gzip`: the caller unpacks a gzipped answer, so a large text
+ * answer may come back packed (`remoteAnswer`); the hub sets it on the counterpart path only.
+ */
+export interface Envelope { method: Method; path: string; contentType?: string; body64?: string; gzip?: boolean }
 
 /** The request in a call's body, or null when it names no allowed route. `path` keeps its query. */
 export function readEnvelope(v: unknown): Envelope | null {
@@ -62,7 +68,42 @@ export function readEnvelope(v: unknown): Envelope | null {
   if (!ROUTES.some(([methods, re]) => (methods as string[]).includes(method) && re.test(pathname))) return null;
   const contentType = typeof o.contentType === "string" ? o.contentType.slice(0, 200) : undefined;
   const body64 = typeof o.body64 === "string" && method !== "GET" ? o.body64 : undefined;
-  return { method: method as Method, path, ...(contentType ? { contentType } : {}), ...(body64 ? { body64 } : {}) };
+  if (o.gzip !== undefined && typeof o.gzip !== "boolean") return null;
+  return { method: method as Method, path, ...(contentType ? { contentType } : {}), ...(body64 ? { body64 } : {}), ...(o.gzip ? { gzip: true } : {}) };
+}
+
+/**
+ * A packed answer on the counterpart path. The marker header, not `Content-Encoding`: the platform
+ * hops between the machines may or may not decode that, and the bytes must arrive as they were sent.
+ */
+export const GZIP_MARK = "x-ai-todo-gzip";
+/** Below this an answer goes plain: packing would gain nothing. */
+export const REMOTE_GZIP_MIN = 1024;
+/** What a packed answer may unpack to; past it the answer is refused (a decompression bomb). */
+export const MAX_UNPACKED = 64 * 1024 * 1024;
+
+/** Text worth packing: JSON, text/*, XML, JavaScript. Not pictures or other already packed types. */
+const compressible = (type: string | null): boolean =>
+  Boolean(type) && /^(text\/|application\/(json|([\w.-]+\+)(json|xml)|xml|javascript)\b)/i.test(type!.trim());
+
+/**
+ * `/api/remote`'s answer: the route's status, content type and bytes. When the envelope asks for it
+ * (`gzip`) and the answer is text above about 1 KB, the bytes go gzipped with `x-ai-todo-gzip: 1`.
+ */
+export function remoteAnswer(env: Envelope, status: number, type: string | null, bytes: ArrayBuffer): Response {
+  const headers = new Headers({ "cache-control": "no-store" });
+  if (type) headers.set("content-type", type);
+  if (env.gzip && bytes.byteLength > REMOTE_GZIP_MIN && compressible(type)) {
+    headers.set(GZIP_MARK, "1");
+    return new Response(Bun.gzipSync(new Uint8Array(bytes)), { status, headers });
+  }
+  return new Response(bytes, { status, headers });
+}
+
+/** A packed answer's bytes unpacked, at most `MAX_UNPACKED` of them (node:zlib's cap stops inflating there). */
+export function unpack(bytes: ArrayBuffer): Uint8Array<ArrayBuffer> {
+  const out = gunzipSync(new Uint8Array(bytes), { maxOutputLength: MAX_UNPACKED });
+  return new Uint8Array(out.buffer as ArrayBuffer, out.byteOffset, out.byteLength);
 }
 
 /** Only this app calls `ops`: here (`ai-todo`) or on a hub (`<hub>/ai-todo`). */
@@ -202,14 +243,19 @@ export function machineFinder(o: { apiUrl: string; app: string; local: string; t
  * unread instead of waiting with it; a write or a picture gets a minute; an execution, the AI's parse
  * and the calls of a move (`long`) keep the long wait they need.
  */
-export interface Timeouts { read: number; write: number; long: number }
-export const TIMEOUTS: Timeouts = { read: 12_000, write: 60_000, long: 16 * 60_000 };
+export interface Timeouts { read: number; write: number; long: number; counterpartRead: number }
+/** A counterpart's read gets longer: its connection channel may be slow (a full list is over a megabyte). */
+export const TIMEOUTS: Timeouts = { read: 12_000, write: 60_000, long: 16 * 60_000, counterpartRead: 30_000 };
 
-/** The wait for one request: `long` for an execution, a parse and a move, `read` for a GET of the list, `write` for the rest (pictures too). */
-export function timeoutOf(env: Envelope, t: Timeouts = TIMEOUTS, long = false): number {
+/**
+ * The wait for one request: `long` for an execution, a parse and a move, `read` for a GET of the list
+ * (`counterpartRead` when the machine is a counterpart), `write` for the rest (pictures too).
+ */
+export function timeoutOf(env: Envelope, t: Timeouts = TIMEOUTS, long = false, via: Transport["kind"] = "bus"): number {
   const pathname = env.path.split("?")[0]!;
   if (long || (env.method === "POST" && (/^\/api\/todos\/\d+\/execute$/.test(pathname) || pathname === "/api/ai/parse"))) return t.long;
-  return env.method === "GET" && !pathname.startsWith("/blobs/") ? t.read : t.write;
+  if (env.method !== "GET" || pathname.startsWith("/blobs/")) return t.write;
+  return via === "counterpart" ? t.counterpartRead : t.read;
 }
 
 /** "12 s", or milliseconds under a second (the tests' short waits). */
@@ -218,8 +264,8 @@ const waited = (ms: number) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${m
 /** How a forwarded request is sent: `long` for the calls of a move, which carry pictures over a slow link. */
 export type Forward = (peer: string, env: Envelope, o?: { long?: boolean }) => Promise<Response>;
 
-/** A request's answer as the page gets it: the status, content type and bytes as the machine gave them. */
-function answerOf(res: Response, bytes: ArrayBuffer): Response {
+/** A request's answer as the page gets it: the status, content type and bytes as the machine gave them (the marker header stays behind). */
+function answerOf(res: Response, bytes: ArrayBuffer | Uint8Array<ArrayBuffer>): Response {
   const headers = new Headers({ "cache-control": "no-store" });
   const type = res.headers.get("content-type");
   if (type) headers.set("content-type", type);
@@ -283,10 +329,12 @@ export function forwarder(o: {
   };
 
   const viaBus = async (peer: string, env: Envelope, signal: AbortSignal): Promise<[Response, ArrayBuffer]> => {
+    // The bus answers plain: a capability's answer passes through as it is.
+    const { gzip: _, ...plain } = env;
     const res = await f(`${o.apiUrl}/api/call/${encodeURIComponent(peer)}/${encodeURIComponent(o.app)}/${CAPABILITY}`, {
       method: "POST",
       headers: { "content-type": "application/json", ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) },
-      body: JSON.stringify(env),
+      body: JSON.stringify(plain),
       signal,
     });
     return [res, await res.arrayBuffer()];
@@ -297,7 +345,8 @@ export function forwarder(o: {
       const res = await f(`${st.url}/api/remote`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-space-service": st.token },
-        body: JSON.stringify(env),
+        // The answer may come back gzipped (`remoteAnswer`); an older machine ignores the ask.
+        body: JSON.stringify({ ...env, gzip: true }),
         signal,
       });
       return [res, await res.arrayBuffer()] as [Response, ArrayBuffer];
@@ -308,22 +357,31 @@ export function forwarder(o: {
     return send(await tokenFor(space, true));
   };
 
+  const unreachable = (peer: string, e: unknown) => Response.json({ ok: false, error: `${peer} unreachable: ${(e as Error).message}` }, { status: 502 });
+
   return async (peer, env, how = {}) => {
-    const ms = timeoutOf(env, t, how.long);
+    let way: Transport;
+    try { way = o.transport ? await o.transport(peer) : { kind: "bus" }; } catch (e) { return unreachable(peer, e); }
+    const ms = timeoutOf(env, t, how.long, way.kind);
     // One wait for the call and the answer's body (a retry after a 401 included); a link that stalls
     // halfway is as silent as one that never starts. A service token has its own short wait.
     const signal = AbortSignal.timeout(ms);
     let res: Response;
     let bytes: ArrayBuffer;
     try {
-      const way = o.transport ? await o.transport(peer) : ({ kind: "bus" } as Transport);
       [res, bytes] = way.kind === "counterpart" ? await viaCounterpart(way.space, env, signal) : await viaBus(peer, env, signal);
     } catch (e) {
       const name = (e as Error).name;
       if (name === "TimeoutError" || name === "AbortError") return Response.json({ ok: false, error: `machine ${peer} did not answer in ${waited(ms)}` }, { status: 504, headers: { "cache-control": "no-store" } });
-      return Response.json({ ok: false, error: `${peer} unreachable: ${(e as Error).message}` }, { status: 502 });
+      return unreachable(peer, e);
     }
-    return answerOf(res, bytes);
+    // A packed answer (counterpart path, `remoteAnswer`); without the marker it is plain, as from an older machine.
+    if (res.headers.get(GZIP_MARK) !== "1") return answerOf(res, bytes);
+    try { return answerOf(res, unpack(bytes)); }
+    catch (e) {
+      const big = (e as { code?: string }).code === "ERR_BUFFER_TOO_LARGE";
+      return Response.json({ ok: false, error: big ? `${peer} sent an answer larger than ${MAX_UNPACKED / 1024 / 1024} MB unpacked` : `${peer} sent a packed answer that does not unpack (${(e as Error).message})` }, { status: 502, headers: { "cache-control": "no-store" } });
+    }
   };
 }
 
