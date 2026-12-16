@@ -1,13 +1,13 @@
 # The installation package's declaration (ai-space docs/app-packages.md, docs/app-catalog.md).
 # space.yaml stays spec 1 for the git deployment; the components here (everything but spec,
-# version, requires, offline, launch and build) must equal its own, except that the blob store
-# falls back to files on a Space without a bucket: src/release.test.ts checks.
+# version, requires, offline, launch, build and counterparts) must equal its own, except that the
+# blob store falls back to files on a Space without a bucket: src/release.test.ts checks.
 # Release: raise `version` (and package.json's), then tag v<version>; .github/workflows/release.yml
 # builds, signs and publishes. `bun run pack` builds the same packages locally.
 
 spec: 2
 name: ai-todo
-version: 0.2.2
+version: 0.2.3
 title: Todo
 description: A todo list with one AI entry that turns free text into tasks, changes the list on request and plans the day; a task can be handed to the AI to do.
 icon: icon.png
@@ -48,6 +48,13 @@ build:
   install: bun install --frozen-lockfile
   run: bun run build
   include: [dist, icon.png, src/cli.ts, src/cards.ts, agents, skills]
+
+# One page over every machine on a package install: ai-todo on another machine of a connection
+# that has same-app access on reaches this one's /api/remote with a service token (src/remote.ts).
+# The platform names the caller in X-Space-Caller-App; the service accepts only ai-todo.
+counterparts:
+  protocol: 1
+  paths: [/api/remote]
 
 # Chat identity on the panel: reads and changes the list through the CLI.
 agents:
