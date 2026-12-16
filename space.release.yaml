@@ -47,7 +47,7 @@ launch:
 build:
   install: bun install --frozen-lockfile
   run: bun run build
-  include: [dist, icon.png, src/cli.ts, src/cards.ts, agents, skills]
+  include: [dist, icon.png, src/cli.ts, src/cards.ts, src/dates.ts, src/config.ts, agents, skills]
 
 # One page over every machine on a package install: ai-todo on another machine of a connection
 # that has same-app access on reaches this one's /api/remote with a service token (src/remote.ts).
