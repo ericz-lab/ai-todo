@@ -11,8 +11,11 @@ test("space.release.yaml carries space.yaml's components", async () => {
   const source = await read("space.yaml");
   const release = await read("space.release.yaml");
   const { spec: _s, service: _sv, url: _u, deploy: _d, storage: sourceStorage, tasks: sourceTasks, ...components } = source;
-  const { spec, version, requires, offline, launch, build, storage, tasks, ...releaseComponents } = release;
+  const { spec, version, requires, offline, launch, build, storage, tasks, counterparts, ...releaseComponents } = release;
   expect(releaseComponents).toEqual(components);
+  // Counterparts are a package's only (spec 2): ai-todo on another machine reaches this one's /api/remote with a service token.
+  expect(source.counterparts).toBeUndefined();
+  expect(counterparts).toEqual({ protocol: 1, paths: ["/api/remote"] });
   // A package's HTTP task names a path on the app's own service; the git deployment's names the loopback port.
   const local = (t: { run: { http?: { url: string } } }) => (t.run.http ? { ...t, run: { ...t.run, http: { ...t.run.http, url: t.run.http.url.replace(/^http:\/\/127\.0\.0\.1:\$\{PORT\}/, "") } } } : t);
   expect(tasks).toEqual((sourceTasks as Parameters<typeof local>[0][]).map(local));
@@ -31,6 +34,16 @@ test("space.release.yaml carries space.yaml's components", async () => {
   expect(build).toMatchObject({ run: "bun run build" });
   // The planner agent runs `bun src/cli.ts` (which prints its chat cards with src/cards.ts): the package must carry both.
   expect((build as { include: string[] }).include).toEqual(expect.arrayContaining(["dist", "src/cli.ts", "src/cards.ts", "agents", "skills", "icon.png"]));
+  // And every module those load at run time (a type-only import is erased).
+  const needed = new Set<string>();
+  const walk = async (file: string) => {
+    if (needed.has(file)) return;
+    needed.add(file);
+    const text = await Bun.file(join(root, file)).text();
+    for (const m of text.matchAll(/^import (?!type )[^;]*?from "\.\/([^"]+)";/gm)) await walk(`src/${m[1]}`);
+  };
+  await walk("src/cli.ts");
+  expect((build as { include: string[] }).include).toEqual(expect.arrayContaining([...needed]));
 });
 
 // A Space before ai-space PR 190 validates a package by writing its components out with Bun.YAML.stringify

@@ -105,7 +105,7 @@ Without `SPACE_API_URL` and `SPACE_APP_TOKEN` the list works and parsing and exe
 CLI over the running service (also what the `planner` agent uses):
 
 ```bash
-bun src/cli.ts list [--all|--done|--review|--deferred] [--q text] [--tag t] [--project p]
+bun src/cli.ts list [--all|--done|--review|--deferred] [--q text] [--tag t] [--project p] [--no-card]   # --no-card: no chat card
 bun src/cli.ts add "订机票" --due 2026-09-26 --priority 2 --tags 出差
 bun src/cli.ts add "订酒店" --parent 3                 # a subtask of #3
 bun src/cli.ts add --drafts '[{"title":"订机票"},{"title":"订酒店"}]'   # several at once (or a file, or - for stdin)
@@ -120,8 +120,11 @@ bun src/cli.ts sweep [on|off] [--every 4|8|24] | sweep run   # the scheduled swe
 
 ## Several machines
 
-Install it on every machine that should keep its own list. On the hub (the space that has the others as
-peers) the sidebar gains a 机器 section: pick a machine to see and change its list and run its tasks. The
+Install it on every machine that should keep its own list. Where it is an installed package, the
+machines find each other through the connections between their spaces: on each machine turn on
+same-app access for the connection (`space connection same-app <connection id> on`). A git deployment is
+found through its peer's catalogue as before. On a space that sees other machines running it (the hub)
+the sidebar gains a 机器 section: pick a machine to see and change its list, and run its tasks. The
 assistant keeps its own machine (its menu); pick the same machine there to have it change that list. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
 
 ## Deploy

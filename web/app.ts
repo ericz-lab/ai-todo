@@ -79,19 +79,25 @@ const at = () => (allMode() ? detailVia : via);
 const on = (path: string, m = at()): string => (m && (path.startsWith("/api/") || path.startsWith("/blobs/")) ? `/api/m/${encodeURIComponent(m)}${path}` : path);
 const nameOf = (m: string) => machines.find((x) => x.via === m)?.name ?? m;
 
-/** How long the page waits for a read: past it the machine is named as not answering, instead of waiting for the edge's own cut-off. */
+/**
+ * How long the page waits for a read: past it the machine is named as not answering, instead of
+ * waiting for the edge's own cut-off. Another machine's read waits past the hub's own wait for it
+ * (30 s to a counterpart, remote.ts `TIMEOUTS`), so the hub's 504 names the cause.
+ */
 const READ_WAIT_MS = 15_000;
+const REMOTE_READ_WAIT_MS = 35_000;
 const api = async <T>(path: string, init: RequestInit = {}, m = at()): Promise<T> => {
   const read = (init.method ?? "GET").toUpperCase() === "GET";
+  const wait = m ? REMOTE_READ_WAIT_MS : READ_WAIT_MS;
   let r: Response;
   let body: T & { ok?: boolean; error?: string };
   try {
-    r = await fetch(on(path, m), { ...(read && !init.signal ? { signal: AbortSignal.timeout(READ_WAIT_MS) } : {}), ...init, headers: { ...(init.body instanceof FormData ? {} : { "content-type": "application/json" }), ...(init.headers ?? {}) } });
+    r = await fetch(on(path, m), { ...(read && !init.signal ? { signal: AbortSignal.timeout(wait) } : {}), ...init, headers: { ...(init.body instanceof FormData ? {} : { "content-type": "application/json" }), ...(init.headers ?? {}) } });
     body = (await r.json().catch(() => ({}))) as T & { ok?: boolean; error?: string };
   } catch (e) {
     if ((e as Error).name !== "TimeoutError") throw e;
     const who = nameOf(m) || L("本机", "This machine");
-    throw new Error(L(`${who} ${READ_WAIT_MS / 1000} 秒内没有回答`, `${who} did not answer in ${READ_WAIT_MS / 1000} s`));
+    throw new Error(L(`${who} ${wait / 1000} 秒内没有回答`, `${who} did not answer in ${wait / 1000} s`));
   }
   if (!r.ok || body.ok === false) throw new Error(body.error ?? `HTTP ${r.status}`);
   return body;

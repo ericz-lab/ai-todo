@@ -12,7 +12,7 @@
 import type { Database } from "bun:sqlite";
 import { KEY_RE, mimeOfKey, newKey, openStore, sniffImage, type BlobStore } from "./blobs.ts";
 import type { RecordImage } from "./types.ts";
-import { callerAllowed, envelopeOf, forwarder, machineFinder, MAX_FORWARD_BYTES, readEnvelope, type Envelope, type Forward, type Machines } from "./remote.ts";
+import { envelopeOf, forwarder, machineFinder, MAX_FORWARD_BYTES, readEnvelope, remoteAnswer, remoteCallerAllowed, type Envelope, type Forward, type Machines } from "./remote.ts";
 import { transferTodo, type MachineCall } from "./transfer.ts";
 import index from "../web/index.html";
 import {
@@ -443,7 +443,7 @@ export function createServer(opts: ServerOptions) {
   const machines = opts.machines ?? (async (): Promise<Machines> => ({ local: machine, peers: [], peerHealth: [], error: null }));
   let selfPort = 0;
 
-  /** A page request for another machine: `/api/m/<peer>/<route>` goes to that machine's instance through the bus. */
+  /** A page request for another machine: `/api/m/<peer>/<route>` goes to that machine's instance (a counterpart or through the bus). */
   const viaPeer = async (req: Request & { params: Record<string, string> }): Promise<Response> => {
     const method = req.method.toUpperCase();
     // A write must come from this app's page: a browser names its origin, and it is this host.
@@ -463,9 +463,14 @@ export function createServer(opts: ServerOptions) {
     return gzipAnswer(await opts.forward(peer, env), req);
   };
 
-  /** The bus capability `ops`: ai-todo on another space asks for one of this page's routes. */
+  /**
+   * `ops`: ai-todo on another machine asks for one of this page's routes, as a counterpart
+   * (`X-Space-Caller-App`) or through the bus (`x-space-caller`). Both headers come from ai-space
+   * only: this service binds loopback, and the platform strips `X-Space-Caller-*` from what it
+   * passes in (`remoteCallerAllowed`). `readEnvelope`'s ROUTES is the one gate for what is reachable.
+   */
   const remote = async (req: Request): Promise<Response> => {
-    if (!callerAllowed(req.headers.get("x-space-caller"), "ai-todo")) return fail("only ai-todo on another space may call ops", 403);
+    if (!remoteCallerAllowed(req.headers, "ai-todo")) return fail("only ai-todo on another space may call ops", 403);
     let env: Envelope | null = null;
     try { env = readEnvelope(await req.json()); } catch { /* not JSON */ }
     if (!env) return fail("not a route of this page", 404);
@@ -474,10 +479,8 @@ export function createServer(opts: ServerOptions) {
       headers: { ...(env.contentType ? { "content-type": env.contentType } : {}), "accept-encoding": "identity" },
       ...(env.body64 ? { body: Buffer.from(env.body64, "base64") } : {}),
     });
-    const headers = new Headers({ "cache-control": "no-store" });
-    const type = res.headers.get("content-type");
-    if (type) headers.set("content-type", type);
-    return new Response(await res.arrayBuffer(), { status: res.status, headers });
+    // Packed when the envelope asks for it and the answer is large text (remoteAnswer).
+    return remoteAnswer(env, res.status, res.headers.get("content-type"), await res.arrayBuffer());
   };
 
   /** One of this page's routes on a machine: here over loopback, on a peer through the bus (transfer.ts). */
@@ -840,7 +843,7 @@ if (import.meta.main) {
   if (abandoned) log(`closed ${abandoned} run(s) left running by the last stop`);
   const machine = process.env.SPACE_NAME?.trim() ?? "";
   const machines = machineFinder({ apiUrl: config.spaceApiUrl, app: "ai-todo", local: machine, token: config.spaceAppToken });
-  const forward = forwarder({ apiUrl: config.spaceApiUrl, app: "ai-todo", token: config.spaceAppToken });
+  const forward = forwarder({ apiUrl: config.spaceApiUrl, app: "ai-todo", token: config.spaceAppToken, transport: machines.transport });
   const { server } = createServer({
     machine, machines, forward,
     db, port: config.port, publicBase: config.publicBase, spaceApiUrl: config.spaceApiUrl, spaceAppToken: config.spaceAppToken,
