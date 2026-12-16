@@ -117,8 +117,11 @@ bun src/cli.ts sweep [on|off] [--every 4|8|24] | sweep run   # the scheduled swe
 
 ## Several machines
 
-Install it on every machine that should keep its own list. On the hub (the space that has the others as
-peers) the sidebar gains a 机器 section: pick a machine to see and change its list, run its tasks and talk
+Install it on every machine that should keep its own list. Where it is an installed package, the
+machines find each other through the connections between their spaces: on each machine turn on
+same-app access for the connection (`space connection same-app <connection id> on`). A git deployment is
+found through its peer's catalogue as before. On a space that sees other machines running it (the hub)
+the sidebar gains a 机器 section: pick a machine to see and change its list, run its tasks and talk
 to the AI about it. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
 
 ## Deploy

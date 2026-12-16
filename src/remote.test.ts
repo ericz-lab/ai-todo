@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileStore } from "./blobs.ts";
 import { openDb } from "./db.ts";
 import { createServer } from "./index.ts";
-import { callerAllowed, forwarder, machineFinder, readEnvelope, timeoutOf, TIMEOUTS } from "./remote.ts";
+import { callerAllowed, forwarder, machineFinder, readEnvelope, remoteCallerAllowed, timeoutOf, TIMEOUTS } from "./remote.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 
@@ -84,7 +84,8 @@ describe("readEnvelope", () => {
     let peers = ["david"];
     let release = () => {};
     let reads = 0;
-    const f = (async () => {
+    const f = (async (u: string) => {
+      if (u.endsWith("/api/app/counterparts")) return new Response("not found", { status: 404 });
       reads++;
       if (reads > 1) await new Promise<void>((r) => { release = r; });
       return Response.json({ apps: peers.map((p) => ({ app: `${p}/ai-todo`, peer: p, provides: ["ops"] })) });
@@ -163,10 +164,15 @@ describe("one page over two machines", () => {
   });
 
   test("ops answers only ai-todo", async () => {
-    const call = (caller?: string) => fetch(`${peerBase}/api/remote`, { method: "POST", headers: { "content-type": "application/json", ...(caller ? { "x-space-caller": caller } : {}) }, body: JSON.stringify({ method: "GET", path: "/api/widget" }) });
+    const call = (caller?: string, app?: string) => fetch(`${peerBase}/api/remote`, { method: "POST", headers: { "content-type": "application/json", ...(caller ? { "x-space-caller": caller } : {}), ...(app ? { "x-space-caller-app": app } : {}) }, body: JSON.stringify({ method: "GET", path: "/api/widget" }) });
     expect((await call("seoul/ai-todo")).status).toBe(200);
     expect((await call("seoul/keep")).status).toBe(403);
     expect((await call()).status).toBe(403);
+    // A counterpart call: the platform names the calling app, and that name alone decides.
+    expect((await call(undefined, "ai-todo")).status).toBe(200);
+    expect((await call(undefined, "keep")).status).toBe(403);
+    expect((await call("hub/ai-todo", "keep")).status).toBe(403);
+    expect((await call(undefined, "")).status).toBe(403);
   });
 
   test("a large answer from the peer comes to the page gzipped", async () => {
@@ -246,6 +252,8 @@ describe("a machine that does not answer", () => {
   const space = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     routes: {
+      // A Space from before counterparts.
+      "/api/app/counterparts": () => Response.json({ ok: false, error: "not found" }, { status: 404 }),
       "/api/capabilities": () => Response.json({ apps: [
         { app: "asleep/ai-todo", peer: "asleep", provides: ["ops"], health: "down", asOf: "2026-11-11T08:00:00.000Z" },
         { app: "old/ai-todo", peer: "old", provides: ["ops"] },
@@ -296,5 +304,185 @@ describe("a machine that does not answer", () => {
     expect(r.status).toBe(504);
     expect(body.error).toBe("old: machine old did not answer in 300 ms");
     expect((await fetch(`${base}/api/todos/${todo.id}`)).status).toBe(200);
+  });
+});
+
+describe("counterparts", () => {
+  type Cp = { space: string; name: string; online?: boolean; asOf?: string; protocol?: number };
+  /** ai-space for the finder: its counterparts (or a status) and its catalogue (or a status). */
+  const spaceFetch = (o: { counterparts?: Cp[] | number | Error; apps?: unknown[] | number | Error }) =>
+    (async (u: string) => {
+      const part = u.endsWith("/api/app/counterparts") ? o.counterparts : o.apps;
+      if (part instanceof Error) throw part;
+      if (typeof part === "number") return Response.json({ ok: false, error: "no" }, { status: part });
+      return Response.json(u.endsWith("/api/app/counterparts") ? { ok: true, counterparts: part ?? [] } : { ok: true, apps: part ?? [] });
+    }) as unknown as typeof fetch;
+  const busPeer = (p: string, extra: Record<string, unknown> = {}) => ({ app: `${p}/ai-todo`, peer: p, provides: ["ops"], ...extra });
+  const find = (f: typeof fetch, now?: () => number) => machineFinder({ apiUrl: "http://s", app: "ai-todo", local: "hub", token: "t", fetch: f, ...(now ? { now } : {}) });
+
+  test("the list merges counterparts and bus peers by name; a name in both is the counterpart", async () => {
+    const m = find(spaceFetch({
+      counterparts: [
+        { space: "sp-laptop", name: "laptop", online: true, asOf: "2026-12-15T08:00:00.000Z", protocol: 1 },
+        { space: "sp-box", name: "box", online: false, asOf: "2026-12-15T07:00:00.000Z", protocol: 1 },
+        { space: "sp-future", name: "future", online: true, protocol: 2 },
+        { space: "sp-self", name: "hub", online: true, protocol: 1 },
+      ],
+      apps: [busPeer("box", { health: "ok" }), busPeer("old")],
+    }));
+    expect(await m()).toEqual({
+      local: "hub", peers: ["box", "laptop", "old"], error: null,
+      peerHealth: [{ name: "box", online: false, asOf: "2026-12-15T07:00:00.000Z" }, { name: "laptop", online: true, asOf: "2026-12-15T08:00:00.000Z" }, { name: "old", online: true }],
+    });
+    expect(await m.transport("box")).toEqual({ kind: "counterpart", space: "sp-box" });
+    expect(await m.transport("laptop")).toEqual({ kind: "counterpart", space: "sp-laptop" });
+    expect(await m.transport("old")).toEqual({ kind: "bus" });
+  });
+
+  test("a Space without counterparts (404) lists the bus peers, with no error", async () => {
+    expect(await find(spaceFetch({ counterparts: 404, apps: [busPeer("old")] }))()).toEqual({ local: "hub", peers: ["old"], peerHealth: [{ name: "old", online: true }], error: null });
+  });
+
+  test("one source failing does not empty the other", async () => {
+    expect(await find(spaceFetch({ counterparts: 500, apps: [busPeer("old")] }))()).toEqual({ local: "hub", peers: ["old"], peerHealth: [{ name: "old", online: true }], error: "ai-space answered HTTP 500 for counterparts" });
+    expect(await find(spaceFetch({ counterparts: [{ space: "sp-l", name: "laptop", online: true }], apps: new Error("connection refused") }))()).toEqual({ local: "hub", peers: ["laptop"], peerHealth: [{ name: "laptop", online: true }], error: "connection refused" });
+  });
+
+  test("each source keeps its last good list through an outage", async () => {
+    let clock = 0;
+    const o: Parameters<typeof spaceFetch>[0] = { counterparts: [{ space: "sp-l", name: "laptop", online: true }], apps: [busPeer("old")] };
+    const m = find(spaceFetch(o), () => clock);
+    expect((await m()).peers).toEqual(["laptop", "old"]);
+    o.counterparts = 502;
+    clock = 31_000;
+    await m(); await Bun.sleep(0);
+    expect(await m()).toMatchObject({ peers: ["laptop", "old"], error: null });
+    expect(await m.transport("laptop")).toEqual({ kind: "counterpart", space: "sp-l" });
+  });
+
+  test("the caller check: X-Space-Caller-App alone decides when present", () => {
+    const h = (o: Record<string, string>) => new Headers(o);
+    expect(remoteCallerAllowed(h({ "x-space-caller-app": "ai-todo" }), "ai-todo")).toBe(true);
+    expect(remoteCallerAllowed(h({ "x-space-caller-app": "keep" }), "ai-todo")).toBe(false);
+    expect(remoteCallerAllowed(h({ "x-space-caller-app": "keep", "x-space-caller": "hub/ai-todo" }), "ai-todo")).toBe(false);
+    expect(remoteCallerAllowed(h({ "x-space-caller": "hub/ai-todo" }), "ai-todo")).toBe(true);
+    expect(remoteCallerAllowed(h({}), "ai-todo")).toBe(false);
+  });
+});
+
+describe("one page over a counterpart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-todo-counterpart-"));
+  const peer = createServer({ db: openDb(":memory:"), port: 0, web: false, blobs: fileStore(join(dir, "peer")), machine: "laptop" }).server;
+  const peerBase = `http://127.0.0.1:${peer.port}`;
+  let clock = Date.parse("2026-12-15T10:00:00.000Z");
+  let issued = 0;
+  let valid = new Set<string>();
+  let refuseTokens = false;
+  let remoteCalls = 0;
+  const seen: { envelope?: unknown; service?: string | null; auth?: string | null } = {};
+  // ai-space on the hub (counterparts, service tokens) and the peer's platform (the service-token path to /api/remote).
+  const f = (async (u: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (u === "http://space/api/app/counterparts") return Response.json({ ok: true, counterparts: [{ space: "sp-laptop", name: "laptop", connection: "c1", version: "0.2.3", protocol: 1, online: true, road: "direct" }] });
+    if (u === "http://space/api/capabilities") return Response.json({ ok: true, apps: [] });
+    if (u === "http://space/api/service-tokens") {
+      seen.auth = headers.get("authorization");
+      const { space } = JSON.parse(String(init.body)) as { space: string };
+      if (refuseTokens || space !== "sp-laptop") return Response.json({ ok: false, error: "same-app access is off for this connection" }, { status: 403 });
+      const token = `tok-${++issued}`;
+      valid.add(token);
+      return Response.json({ ok: true, url: "https://peer.example/", token, expiresAt: new Date(clock + 10 * 60_000).toISOString(), road: "direct" });
+    }
+    if (u === "https://peer.example/api/remote") {
+      remoteCalls++;
+      seen.service = headers.get("x-space-service");
+      if (!valid.has(seen.service ?? "")) return Response.json({ ok: false, error: "service token expired" }, { status: 401 });
+      seen.envelope = JSON.parse(String(init.body));
+      // The platform drops incoming X-Space-Caller-* and names the caller itself.
+      const res = await fetch(`${peerBase}/api/remote`, { method: "POST", headers: { "content-type": "application/json", "x-space-caller-app": "ai-todo", "x-space-caller-space": "sp-hub", "x-space-caller-name": "hub" }, body: init.body as string });
+      return new Response(await res.arrayBuffer(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "" } });
+    }
+    return new Response("unexpected " + u, { status: 599 });
+  }) as unknown as typeof fetch;
+  const machines = machineFinder({ apiUrl: "http://space", app: "ai-todo", local: "hub", token: "t", fetch: f });
+  const hub = createServer({
+    db: openDb(":memory:"), port: 0, web: false, blobs: fileStore(join(dir, "hub")), machine: "hub",
+    machines, forward: forwarder({ apiUrl: "http://space", app: "ai-todo", token: "t", fetch: f, transport: machines.transport, now: () => clock }),
+  }).server;
+  const base = `http://127.0.0.1:${hub.port}`;
+  afterAll(() => { hub.stop(true); peer.stop(true); rmSync(dir, { recursive: true, force: true }); });
+  const send = (path: string, method: string, body?: unknown) =>
+    fetch(base + path, { method, headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+
+  test("the hub lists the counterpart", async () => {
+    expect(await (await fetch(`${base}/api/machines`)).json()).toEqual({ ok: true, local: "hub", peers: ["laptop"], peerHealth: [{ name: "laptop", online: true }], error: null });
+  });
+
+  test("requests go to the counterpart's /api/remote as the same envelope, with one kept token", async () => {
+    const res = await send("/api/m/laptop/api/todos", "POST", { title: "On the laptop" });
+    expect(res.status).toBe(201);
+    expect(seen.auth).toBe("Bearer t");
+    expect(seen.service).toBe("tok-1");
+    expect(seen.envelope).toEqual({ method: "POST", path: "/api/todos", contentType: "application/json", body64: Buffer.from(JSON.stringify({ title: "On the laptop" })).toString("base64") });
+    const { todo } = (await res.json()) as { todo: { id: number } };
+    const there = (await (await fetch(`${peerBase}/api/todos?fields=list`)).json()) as { todos: { title: string }[] };
+    expect(there.todos.map((t) => t.title)).toEqual(["On the laptop"]);
+    expect(((await (await fetch(`${base}/api/m/laptop/api/todos/${todo.id}`)).json()) as { todo: { title: string } }).todo.title).toBe("On the laptop");
+    expect((await fetch(`${base}/api/m/laptop/api/runs/999`)).status).toBe(404);
+    expect(issued).toBe(1);
+  });
+
+  test("a picture goes up as multipart and comes back", async () => {
+    const { todo } = (await (await send("/api/m/laptop/api/todos", "POST", { title: "Screenshot" })).json()) as { todo: { id: number } };
+    const form = new FormData();
+    form.append("content", "see the picture");
+    form.append("images", new File([png], "shot.png", { type: "image/png" }));
+    const up = await fetch(`${base}/api/m/laptop/api/todos/${todo.id}/records`, { method: "POST", body: form });
+    expect(up.status).toBe(201);
+    const key = ((await up.json()) as { record: { attachments: { key: string }[] } }).record.attachments[0]!.key;
+    const img = await fetch(`${base}/api/m/laptop/blobs/${key}`);
+    expect(img.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await img.arrayBuffer())).toEqual(png);
+  });
+
+  test("a revoked token (401) is replaced once and the request retried", async () => {
+    valid = new Set();
+    const before = issued;
+    const calls = remoteCalls;
+    expect((await fetch(`${base}/api/m/laptop/api/widget`)).status).toBe(200);
+    expect(issued).toBe(before + 1);
+    expect(remoteCalls).toBe(calls + 2);
+    expect(seen.service).toBe(`tok-${issued}`);
+  });
+
+  test("a token near its expiry is replaced before it is used", async () => {
+    const before = issued;
+    clock += 9.5 * 60_000;
+    expect((await fetch(`${base}/api/m/laptop/api/widget`)).status).toBe(200);
+    expect(issued).toBe(before + 1);
+    expect((await fetch(`${base}/api/m/laptop/api/widget`)).status).toBe(200);
+    expect(issued).toBe(before + 1);
+  });
+
+  test("a 401 after the new token is the answer; no second retry", async () => {
+    // Tokens are issued but never accepted.
+    const realAdd = valid.add.bind(valid);
+    valid.add = () => valid;
+    valid.clear();
+    const calls = remoteCalls;
+    const res = await fetch(`${base}/api/m/laptop/api/widget`);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "service token expired" });
+    expect(remoteCalls).toBe(calls + 2);
+    valid.add = realAdd;
+  });
+
+  test("a refused service token is 502 with the Space's reason", async () => {
+    refuseTokens = true;
+    valid.clear();
+    const res = await fetch(`${base}/api/m/laptop/api/widget`);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ ok: false, error: "laptop unreachable: no service token (same-app access is off for this connection)" });
+    refuseTokens = false;
   });
 });
