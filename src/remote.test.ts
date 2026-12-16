@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileStore } from "./blobs.ts";
 import { openDb } from "./db.ts";
 import { createServer } from "./index.ts";
-import { callerAllowed, forwarder, machineFinder, readEnvelope, remoteCallerAllowed, timeoutOf, TIMEOUTS } from "./remote.ts";
+import { callerAllowed, forwarder, GZIP_MARK, machineFinder, readEnvelope, remoteCallerAllowed, timeoutOf, TIMEOUTS } from "./remote.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 
@@ -29,6 +29,11 @@ describe("readEnvelope", () => {
     expect(readEnvelope({ method: "GET", path: "/api/../healthz" })).toBeNull();
     expect(readEnvelope({ method: "GET", path: "//evil.example/api/todos" })).toBeNull();
     expect(readEnvelope({ method: "GET", path: "/api/todos", body64: "eA==" })).toEqual({ method: "GET", path: "/api/todos" });
+    // The ask for a packed answer: a boolean only.
+    expect(readEnvelope({ method: "GET", path: "/api/todos", gzip: true })).toEqual({ method: "GET", path: "/api/todos", gzip: true });
+    expect(readEnvelope({ method: "GET", path: "/api/todos", gzip: false })).toEqual({ method: "GET", path: "/api/todos" });
+    expect(readEnvelope({ method: "GET", path: "/api/todos", gzip: "yes" })).toBeNull();
+    expect(readEnvelope({ method: "GET", path: "/api/todos", gzip: 1 })).toBeNull();
   });
 
   test("callers: ai-todo here or on another space", () => {
@@ -79,6 +84,28 @@ describe("readEnvelope", () => {
     expect(TIMEOUTS.long).toBeGreaterThanOrEqual(15 * 60_000);
   });
 
+  test("forward waits: a counterpart's read gets 30 s, a bus read 12 s; writes and pictures as before", () => {
+    expect(timeoutOf({ method: "GET", path: "/api/todos?status=all&limit=500" }, TIMEOUTS, false, "counterpart")).toBe(30_000);
+    expect(timeoutOf({ method: "GET", path: "/api/todos?status=all&limit=500" }, TIMEOUTS, false, "bus")).toBe(12_000);
+    expect(timeoutOf({ method: "GET", path: "/blobs/records/3/1-ab.png" }, TIMEOUTS, false, "counterpart")).toBe(60_000);
+    expect(timeoutOf({ method: "PATCH", path: "/api/todos/3" }, TIMEOUTS, false, "counterpart")).toBe(60_000);
+    expect(timeoutOf({ method: "GET", path: "/api/todos/3" }, TIMEOUTS, true, "counterpart")).toBe(TIMEOUTS.long);
+  });
+
+  test("forward waits: a silent counterpart read gives up after its own wait, a bus read after the shorter one", async () => {
+    // Short waits stand in for 30 s and 12 s; the fake answers nothing until the wait aborts it.
+    const silent = (async (u: string, init: RequestInit = {}) => {
+      if (u.endsWith("/api/service-tokens")) return Response.json({ ok: true, url: "https://peer.example", token: "tok", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+      return new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as unknown as typeof fetch;
+    const via = (kind: "counterpart" | "bus") => forwarder({ apiUrl: "http://space", app: "ai-todo", token: "t", fetch: silent, timeouts: { read: 20, counterpartRead: 50 }, transport: () => (kind === "bus" ? { kind } : { kind, space: "sp" }) });
+    const cp = await via("counterpart")("laptop", { method: "GET", path: "/api/todos?status=all&limit=500" });
+    expect(cp.status).toBe(504);
+    expect(await cp.json()).toEqual({ ok: false, error: "machine laptop did not answer in 50 ms" });
+    const bus = await via("bus")("old", { method: "GET", path: "/api/todos?status=all&limit=500" });
+    expect(await bus.json()).toEqual({ ok: false, error: "machine old did not answer in 20 ms" });
+  });
+
   test("machines: past 30 s the kept list answers at once while the catalogue is read again", async () => {
     let clock = 0;
     let peers = ["david"];
@@ -108,7 +135,9 @@ describe("one page over two machines", () => {
   const peer = createServer({ db: openDb(":memory:"), port: 0, web: false, blobs: fileStore(join(dir, "peer")), machine: "david" }).server;
   const peerBase = `http://127.0.0.1:${peer.port}`;
   // The bus between them: the hub's call reaches the peer's /api/remote as `<hub>/ai-todo`, the answer comes back whole.
+  const busEnvelopes: Record<string, unknown>[] = [];
   const bus = (async (_url: string, init: RequestInit) => {
+    busEnvelopes.push(JSON.parse(String(init.body)));
     const res = await fetch(`${peerBase}/api/remote`, { ...init, headers: { ...(init.headers as Record<string, string>), "x-space-caller": "seoul/ai-todo" } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "" } });
   }) as unknown as typeof fetch;
@@ -243,6 +272,12 @@ describe("one page over two machines", () => {
 
   test("a run is read as it stands", async () => {
     expect((await fetch(`${base}/api/m/david/api/runs/999`)).status).toBe(404);
+  });
+
+  test("the bus is not asked for a packed answer", async () => {
+    expect((await fetch(`${base}/api/m/david/api/todos?status=all&limit=500`)).status).toBe(200);
+    expect(busEnvelopes.length).toBeGreaterThan(0);
+    expect(busEnvelopes.some((e) => "gzip" in e)).toBe(false);
   });
 });
 
@@ -379,7 +414,9 @@ describe("one page over a counterpart", () => {
   let valid = new Set<string>();
   let refuseTokens = false;
   let remoteCalls = 0;
-  const seen: { envelope?: unknown; service?: string | null; auth?: string | null } = {};
+  /** `old`: the peer is an older ai-todo that ignores the ask for a packed answer; `answer`: the platform answers this instead. */
+  const peerIs: { old?: boolean; answer?: () => Response } = {};
+  const seen: { envelope?: unknown; service?: string | null; auth?: string | null; mark?: string | null; wireBytes?: number } = {};
   // ai-space on the hub (counterparts, service tokens) and the peer's platform (the service-token path to /api/remote).
   const f = (async (u: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
@@ -398,9 +435,15 @@ describe("one page over a counterpart", () => {
       seen.service = headers.get("x-space-service");
       if (!valid.has(seen.service ?? "")) return Response.json({ ok: false, error: "service token expired" }, { status: 401 });
       seen.envelope = JSON.parse(String(init.body));
+      if (peerIs.answer) return peerIs.answer();
+      const envelope = { ...(seen.envelope as Record<string, unknown>) };
+      if (peerIs.old) delete envelope.gzip;
       // The platform drops incoming X-Space-Caller-* and names the caller itself.
-      const res = await fetch(`${peerBase}/api/remote`, { method: "POST", headers: { "content-type": "application/json", "x-space-caller-app": "ai-todo", "x-space-caller-space": "sp-hub", "x-space-caller-name": "hub" }, body: init.body as string });
-      return new Response(await res.arrayBuffer(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "" } });
+      const res = await fetch(`${peerBase}/api/remote`, { method: "POST", headers: { "content-type": "application/json", "x-space-caller-app": "ai-todo", "x-space-caller-space": "sp-hub", "x-space-caller-name": "hub" }, body: JSON.stringify(envelope) });
+      const bytes = await res.arrayBuffer();
+      seen.mark = res.headers.get(GZIP_MARK);
+      seen.wireBytes = bytes.byteLength;
+      return new Response(bytes, { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "", ...(seen.mark ? { [GZIP_MARK]: seen.mark } : {}) } });
     }
     return new Response("unexpected " + u, { status: 599 });
   }) as unknown as typeof fetch;
@@ -423,7 +466,7 @@ describe("one page over a counterpart", () => {
     expect(res.status).toBe(201);
     expect(seen.auth).toBe("Bearer t");
     expect(seen.service).toBe("tok-1");
-    expect(seen.envelope).toEqual({ method: "POST", path: "/api/todos", contentType: "application/json", body64: Buffer.from(JSON.stringify({ title: "On the laptop" })).toString("base64") });
+    expect(seen.envelope).toEqual({ method: "POST", path: "/api/todos", contentType: "application/json", body64: Buffer.from(JSON.stringify({ title: "On the laptop" })).toString("base64"), gzip: true });
     const { todo } = (await res.json()) as { todo: { id: number } };
     const there = (await (await fetch(`${peerBase}/api/todos?fields=list`)).json()) as { todos: { title: string }[] };
     expect(there.todos.map((t) => t.title)).toEqual(["On the laptop"]);
@@ -443,6 +486,54 @@ describe("one page over a counterpart", () => {
     const img = await fetch(`${base}/api/m/laptop/blobs/${key}`);
     expect(img.headers.get("content-type")).toBe("image/png");
     expect(Buffer.from(await img.arrayBuffer())).toEqual(png);
+    // A picture is not packed again.
+    expect(seen.mark).toBeNull();
+  });
+
+  test("a large list comes over packed, and the page gets the very bytes and type the peer's route answers", async () => {
+    for (let i = 0; i < 20; i++) await fetch(`${peerBase}/api/todos`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: `Long ${i}`, notes: "note ".repeat(400) }) });
+    const path = "/api/todos?status=all&limit=500";
+    const direct = await fetch(peerBase + path);
+    const want = new Uint8Array(await direct.arrayBuffer());
+    expect(want.byteLength).toBeGreaterThan(20_000);
+    const res = await fetch(`${base}/api/m/laptop${path}`, { headers: { "accept-encoding": "identity" } });
+    expect(res.status).toBe(200);
+    expect(seen.mark).toBe("1");
+    expect(seen.wireBytes!).toBeLessThan(want.byteLength / 4);
+    expect(res.headers.get("content-type")).toBe(direct.headers.get("content-type"));
+    expect(res.headers.has(GZIP_MARK)).toBe(false);
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(want);
+  });
+
+  test("a small answer goes plain", async () => {
+    expect((await fetch(`${base}/api/m/laptop/api/runs/999`)).status).toBe(404);
+    expect(seen.mark).toBeNull();
+  });
+
+  test("an older peer that ignores the ask answers plain, and the page gets the same", async () => {
+    peerIs.old = true;
+    const path = "/api/todos?status=all&limit=500";
+    const want = new Uint8Array(await (await fetch(peerBase + path)).arrayBuffer());
+    const res = await fetch(`${base}/api/m/laptop${path}`);
+    expect(seen.mark).toBeNull();
+    expect(seen.wireBytes).toBe(want.byteLength);
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(want);
+    peerIs.old = false;
+  });
+
+  test("a packed answer that does not unpack, or unpacks past 64 MB, is a clean 502", async () => {
+    peerIs.answer = () => new Response("not gzip at all", { headers: { "content-type": "application/json", [GZIP_MARK]: "1" } });
+    const bad = await fetch(`${base}/api/m/laptop/api/todos`);
+    expect(bad.status).toBe(502);
+    const body = (await bad.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toStartWith("laptop sent a packed answer that does not unpack");
+    const bomb = Bun.gzipSync(new Uint8Array(65 * 1024 * 1024));
+    peerIs.answer = () => new Response(bomb, { headers: { "content-type": "application/json", [GZIP_MARK]: "1" } });
+    const big = await fetch(`${base}/api/m/laptop/api/todos`);
+    expect(big.status).toBe(502);
+    expect(await big.json()).toEqual({ ok: false, error: "laptop sent an answer larger than 64 MB unpacked" });
+    delete peerIs.answer;
   });
 
   test("a revoked token (401) is replaced once and the request retried", async () => {

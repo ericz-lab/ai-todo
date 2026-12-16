@@ -12,7 +12,7 @@
 import type { Database } from "bun:sqlite";
 import { KEY_RE, mimeOfKey, newKey, openStore, sniffImage, type BlobStore } from "./blobs.ts";
 import type { RecordImage } from "./types.ts";
-import { envelopeOf, forwarder, machineFinder, MAX_FORWARD_BYTES, readEnvelope, remoteCallerAllowed, type Envelope, type Forward, type Machines } from "./remote.ts";
+import { envelopeOf, forwarder, machineFinder, MAX_FORWARD_BYTES, readEnvelope, remoteAnswer, remoteCallerAllowed, type Envelope, type Forward, type Machines } from "./remote.ts";
 import { transferTodo, type MachineCall } from "./transfer.ts";
 import index from "../web/index.html";
 import {
@@ -533,10 +533,8 @@ export function createServer(opts: ServerOptions) {
       headers: { ...(env.contentType ? { "content-type": env.contentType } : {}), "accept-encoding": "identity" },
       ...(env.body64 ? { body: Buffer.from(env.body64, "base64") } : {}),
     });
-    const headers = new Headers({ "cache-control": "no-store" });
-    const type = res.headers.get("content-type");
-    if (type) headers.set("content-type", type);
-    return new Response(await res.arrayBuffer(), { status: res.status, headers });
+    // Packed when the envelope asks for it and the answer is large text (remoteAnswer).
+    return remoteAnswer(env, res.status, res.headers.get("content-type"), await res.arrayBuffer());
   };
 
   /** One of this page's routes on a machine: here over loopback, on a peer through the bus (transfer.ts). */
