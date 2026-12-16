@@ -669,6 +669,19 @@ export function undoTodos(db: Database, items: { id: number; version?: number }[
 }
 
 /** Explicit ordering among open todos: `ids` in the wanted order get positions 1..n. */
+/**
+ * A mark of the list as it stands, which moves whenever anything the page shows changes: a todo added,
+ * edited, moved, reordered or deleted, a record or a plan written (every change writes or touches a
+ * `todo_events` row, and an edit coalesced into the last event moves its `at`). The page polls it
+ * (`GET /api/changes`) to show changes made elsewhere, such as the assistant's planner through the CLI.
+ * Opaque: compare for equality only.
+ */
+export function changeMark(db: Database): string {
+  const r = db.query(`SELECT (SELECT count(*) FROM todos) AS n, (SELECT max(updated_at) FROM todos) AS u, (SELECT total(position * id) FROM todos) AS p,
+    (SELECT max(id) FROM todo_events) AS e, (SELECT max(at) FROM todo_events) AS a`).get() as { n: number; u: string | null; p: number; e: number | null; a: string | null };
+  return [r.n, r.u ?? "", r.p, r.e ?? 0, r.a ?? ""].join("|");
+}
+
 export function reorderTodos(db: Database, ids: number[]): void {
   const tx = db.transaction((list: number[]) => {
     list.forEach((id, i) => db.query("UPDATE todos SET position = ? WHERE id = ?").run(i + 1, id));

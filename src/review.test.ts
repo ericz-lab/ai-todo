@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { chatContext, cleanAction, executePrompt } from "./ai.ts";
+import { executePrompt } from "./ai.ts";
 import {
   cleanStatus, ConflictError, countTodos, createTodo, cursorOf, getTodo, listEvents, listRecords, listTodos, listTodoSummaries, openDb, reviewTodo, statusCounts, updateTodo,
 } from "./db.ts";
@@ -185,17 +185,14 @@ describe("review through the service", () => {
     expect((await j(`/api/todos/${t.id}/review`, { verdict: "accept" })).body.todo).toMatchObject({ status: "done" });
   });
 
-  test("chat operations: review, reject with a reason, done on a todo in review accepts", async () => {
-    const t = (await j("/api/todos", { title: "chat" })).body.todo!;
-    const apply = (ops: unknown[]) => j("/api/ai/apply", { text: "```todo-actions\n" + JSON.stringify(ops) + "\n```" });
-    expect(((await apply([{ op: "review", id: t.id }])).body.results as { todo: Todo }[])[0]!.todo.status).toBe("review");
-    const bad = await apply([{ op: "reject", id: t.id }]);
-    expect(bad.body.rejected).toBe(1);
-    expect(((await apply([{ op: "reject", id: t.id, reason: "再查一遍" }])).body.results as { todo: Todo }[])[0]!.todo.status).toBe("doing");
-    await apply([{ op: "review", id: t.id }]);
-    const done = (await apply([{ op: "done", id: t.id }])).body.results as { ok: boolean; todo: Todo }[];
-    expect(done[0]!.todo.status).toBe("done");
-    expect(listEvents(db, t.id)[0]).toMatchObject({ kind: "done", data: { source: "chat", verdict: "accept" } });
+  test("the CLI's routes: review, reject with a reason, accept", async () => {
+    const t = (await j("/api/todos", { title: "planner" })).body.todo!;
+    expect((await j(`/api/todos/${t.id}`, { status: "review", source: "cli" }, "PATCH")).body.todo).toMatchObject({ status: "review" });
+    expect((await j(`/api/todos/${t.id}/review`, { verdict: "reject", source: "cli" })).status).toBe(400);
+    expect((await j(`/api/todos/${t.id}/review`, { verdict: "reject", reason: "再查一遍", source: "cli" })).body.todo).toMatchObject({ status: "doing" });
+    await j(`/api/todos/${t.id}`, { status: "review", source: "cli" }, "PATCH");
+    expect((await j(`/api/todos/${t.id}/review`, { verdict: "accept", source: "cli" })).body.todo).toMatchObject({ status: "done" });
+    expect(listEvents(db, t.id)[0]).toMatchObject({ kind: "done", data: { source: "cli", verdict: "accept" } });
   });
 
   test("lists: status review in the API and the capability, counts in every answer", async () => {
@@ -271,15 +268,7 @@ describe("review through the service", () => {
 
 describe("review for the AI and the panel", () => {
   const t = (id: number, status: Todo["status"]): Todo => ({ id, title: `t${id}`, notes: "", plan: "", planVersion: 0, status, priority: 0, due: null, tags: [], project: null, source: "manual", parentId: null, subtasks: { total: 0, done: 0 }, position: id, version: 1, createdAt: "", updatedAt: "", doneAt: null });
-  test("chat context and prompts", () => {
-    const ctx = chatContext([t(1, "open"), t(2, "review")], { now: new Date("2026-10-25T00:00:00Z"), timezone: "Asia/Shanghai", lang: "zh" });
-    expect(ctx.text).toContain("Open tasks (1)");
-    expect(ctx.text).toContain("Awaiting your acceptance (1)");
-    expect(ctx.text.split("Awaiting your acceptance")[1]).toContain("#2");
-    expect(ctx.system).toContain('{"op":"reject","id":N,"reason":"…"}');
-    expect(cleanAction({ op: "review", id: 2 })).toEqual({ op: "review", id: 2 });
-    expect(cleanAction({ op: "reject", id: 2, reason: " 不行 " })).toEqual({ op: "reject", id: 2, reason: "不行" });
-    expect(() => cleanAction({ op: "reject", id: 2 })).toThrow("reason");
+  test("the executor knows a task in review awaits the person", () => {
     expect(executePrompt(t(2, "review"), { now: new Date(), timezone: "UTC", lang: "zh" })).toContain("awaiting the person's acceptance");
   });
   test("the panel card is the review list: it counts and lists what waits for acceptance and links the view", () => {

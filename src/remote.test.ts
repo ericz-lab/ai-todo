@@ -21,7 +21,9 @@ describe("readEnvelope", () => {
     expect(readEnvelope({ method: "POST", path: "/api/sweep/run" })?.path).toBe("/api/sweep/run");
     expect(readEnvelope({ method: "POST", path: "/jobs/sweep" })).toBeNull();
     expect(readEnvelope({ method: "GET", path: "/api/runs/3/stream" })).toBeNull();
-    expect(readEnvelope({ method: "POST", path: "/space/chat/threads" })).toBeNull();
+    expect(readEnvelope({ method: "GET", path: "/api/changes" })?.path).toBe("/api/changes");
+    expect(readEnvelope({ method: "POST", path: "/api/ai/apply" })).toBeNull();
+    expect(readEnvelope({ method: "GET", path: "/api/ai/context" })).toBeNull();
     expect(readEnvelope({ method: "POST", path: "/api/remote" })).toBeNull();
     expect(readEnvelope({ method: "POST", path: "/api/capabilities/create" })).toBeNull();
     expect(readEnvelope({ method: "GET", path: "/api/m/x/api/todos" })).toBeNull();
@@ -74,7 +76,7 @@ describe("readEnvelope", () => {
 
   test("forward waits: 12 s for a read, a minute for a write or a picture, the long wait for an execution and a parse", () => {
     expect(timeoutOf({ method: "GET", path: "/api/todos?status=active&fields=list&limit=1" })).toBe(12_000);
-    expect(timeoutOf({ method: "GET", path: "/api/ai/context?lang=en" })).toBe(12_000);
+    expect(timeoutOf({ method: "GET", path: "/api/changes" })).toBe(12_000);
     expect(timeoutOf({ method: "GET", path: "/blobs/records/3/1-ab.png" })).toBe(60_000);
     expect(timeoutOf({ method: "PATCH", path: "/api/todos/3" })).toBe(60_000);
     expect(timeoutOf({ method: "POST", path: "/api/todos/3/records" })).toBe(60_000);
