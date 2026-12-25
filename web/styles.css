@@ -363,4 +363,10 @@ dialog.plan-full { width:min(760px, calc(100% - 24px));max-width:none;max-height
   .iv-stage { padding:52px 0 0 }
   .iv-prev { left:6px } .iv-next { right:6px }
 }
+
+/* Under the system bar the brand and the heading are folded: no gap is left where they stood. */
+:root[data-bar="space"] .sp-brand { padding-block:0 }
+:root[data-bar="space"] .sp-center > :is(.sp-head, .sp-mbar) { position:absolute }
+/* The language and the theme stand beside a control that stays. */
+:root[data-bar="space"] .sp-side-foot > [data-space-bar] { position:absolute }
 }

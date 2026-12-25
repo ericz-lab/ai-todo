@@ -175,6 +175,16 @@ const checkHtml = (checked: boolean, label = "") => `<label class="sp-check"><in
 const modeNow = (): ThemeMode => { const m = document.documentElement.dataset.mode; return m === "light" || m === "dark" ? m : "system"; };
 applyTheme(modeNow(), false);
 $("#theme").onclick = () => applyTheme(({ system: "light", light: "dark", dark: "system" } as const)[modeNow()]);
+// In the system bar the panel's language and theme hold, and change while the page is open; they are not saved.
+addEventListener("space-bar", (e) => {
+  const panel = (e as CustomEvent<{ lang: "zh" | "en"; theme: "light" | "dark" }>).detail;
+  applyTheme(panel.theme, false);
+  if ((panel.lang === "en") === EN) return;
+  // Every string is written in one language: the page is opened again in the other one.
+  const u = new URL(location.href);
+  u.searchParams.set("lang", panel.lang);
+  location.replace(u.toString());
+});
 
 // ---- state
 type View = "today" | "upcoming" | "all" | "review" | "done" | "deferred";
