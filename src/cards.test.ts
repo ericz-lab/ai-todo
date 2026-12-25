@@ -270,7 +270,7 @@ describe("list and its card", () => {
   /** The ids of the todo lines (a subtask's too: its arrow is in the title column), in the order printed. */
   const printedIds = (out: string) => out.split("\n").map((l) => /^#(\d+)\t/.exec(l)?.[1]).filter((x): x is string => !!x);
   const add = async (n: number, from: number, extra: Record<string, unknown> = {}) => {
-    const drafts = Array.from({ length: n }, (_, i) => ({ title: `任务 ${from + i}`, ...(i % 2 ? { due: `2027-01-${String((i % 28) + 1).padStart(2, "0")}` } : { priority: i % 4 }), ...extra }));
+    const drafts = Array.from({ length: n }, (_, i) => ({ title: `任务 ${from + i}`, ...(i % 2 ? { due: `2099-01-${String((i % 28) + 1).padStart(2, "0")}` } : { priority: i % 4 }), ...extra }));
     const r = await fetch(`${base}/api/todos/bulk`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ drafts, source: "cli" }) });
     expect(r.ok).toBe(true);
   };
@@ -290,7 +290,7 @@ describe("list and its card", () => {
     expect(card).toMatchObject({ kind: "list", style: "compact", title: "待办 3 条", state: "card-state" });
     expect(card!.actions).toBeUndefined();
     expect(card!.items.map((i) => i.id)).toEqual(printedIds(out));
-    expect(card!.items.find((i) => i.title === "任务 2")).toMatchObject({ date: "2027-01-02", when: "周六 2027-01-02", value: "周六 2027-01-02" });
+    expect(card!.items.find((i) => i.title === "任务 2")).toMatchObject({ date: "2099-01-02", when: "周五 2099-01-02", value: "周五 2099-01-02" });
     expect(card!.items.find((i) => i.title === "任务 1")!.value).toBeUndefined();
     expect(card!.items.find((i) => i.title === "任务 3")!.value).toBe("中");
     const bare = await cli(["list", "--no-card"]);
