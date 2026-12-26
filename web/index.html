@@ -21,6 +21,8 @@
 <link rel="stylesheet" href="./styles.css">
 <!-- ai-space usage heartbeat (docs/usage.md); added at runtime so Bun's HTML bundler leaves it alone -->
 <script>(function(){var s=document.createElement("script");s.src="/_space/usage.js";s.defer=true;document.head.appendChild(s)})()</script>
+<!-- ai-space conversations beside the page (docs/talks.md): window.spaceTalk; a 404 on an older ai-space -->
+<script>(function(){var s=document.createElement("script");s.src="/_space/talk.js";s.defer=true;document.head.appendChild(s)})()</script>
 <!-- ai-space feedback button (docs/feedback.md); shows only when the owner turned it on; a 404 on an older ai-space -->
 <script>(function(){var s=document.createElement("script");s.src="/_space/feedback.js";s.defer=true;document.head.appendChild(s)})()</script>
 </head>
@@ -163,6 +165,8 @@
       </div>
       <div class="d-run">
         <button type="button" class="sp-btn-ink" id="d-execute" title="交给 AI 智能体执行：先选仅调研还是写代码，以及权限" data-en-title="Hand it to an AI agent: choose research or code, and what it may do"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.5l-1.8-5.9L4.5 10.8 10.2 9Z"/></svg><span data-en="Run with AI">AI 执行</span></button>
+        <span id="d-talk" aria-live="polite"></span>
+        <button type="button" class="sp-btn" id="d-again" title="不接着原来的，另开一个对话" data-en-title="Begin another one instead of going on with this" data-en="New conversation" hidden>新对话</button>
         <input id="d-extra" class="sp-input d-extra" placeholder="给这次执行的补充说明（可选）" autocomplete="off" aria-label="给这次执行的补充说明" data-en-ph="Extra instructions for this run (optional)" data-en-aria="Extra instructions for this run">
       </div>
       <div class="d-actions">

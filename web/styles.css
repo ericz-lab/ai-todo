@@ -234,6 +234,7 @@ body.modal-open { overflow:hidden }
 .d-notes-view:hover { border-color:var(--muted) }
 .d-run { display:flex;align-items:center;gap:8px;flex-wrap:wrap }
 .d-run .ic { width:14px;height:14px }
+#d-talk:empty { display:none }
 .d-extra { flex:1;min-width:180px;width:auto }
 .ra-body { display:flex;flex-direction:column;gap:16px;padding:16px 20px 20px }
 .ra-kind { align-self:flex-start }
@@ -302,7 +303,11 @@ body.modal-open { overflow:hidden }
 .runs:empty { display:none }
 .run { padding:12px 14px;border-radius:var(--r-well);background:var(--well) }
 .run-head .sp-btn { margin-left:auto }
+.run-head .sp-btn ~ .sp-btn { margin-left:0 }
 .run .md:empty::before { content:"正在执行…";color:var(--muted) }
+/* A conversation's words are in the conversation until there is an answer. */
+.run.talk .md:empty { display:none }
+.run.talk .run-head:has(+ .md:empty) { margin-bottom:0 }
 .history summary { display:flex;align-items:center;cursor:pointer;list-style:none }
 .history summary::-webkit-details-marker { display:none }
 .history summary::after { content:"";width:7px;height:7px;margin-left:10px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:rotate(-45deg);transition:transform .15s }

@@ -4,7 +4,7 @@
  * edited, but every earlier text is kept as a version (never lose history).
  */
 import { Database } from "bun:sqlite";
-import { PRIORITIES, SOURCES, STATUSES, type StatusCounts, type TodoSummary, type Draft, type Patch, type Priority, type Run, type Source, type Status, type Todo, type TodoEvent, type OperationRecord, type RecordImage, type PlanVersion, type RecordRevision } from "./types.ts";
+import { PRIORITIES, SOURCES, STATUSES, type StatusCounts, type TodoSummary, type Draft, type Patch, type Priority, type Run, type Source, type Status, type Todo, type TodoEvent, type OperationRecord, type RecordImage, type PlanVersion, type RecordRevision, type RunTalk } from "./types.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS todos (
@@ -134,6 +134,10 @@ export function openDb(path: string): Database {
   // The week's trend reads the done events by time; without this it scans every event.
   db.exec("CREATE INDEX IF NOT EXISTS todo_events_kind ON todo_events(kind, at)");
   db.exec(SWEEP_SCHEMA);
+  // A run that is a conversation in ai-space (src/talks.ts): which one, and how it was when last read.
+  const runCols = db.query("PRAGMA table_info(runs)").all() as { name: string }[];
+  for (const c of ["talk_id", "talk_url", "talk_state", "talk_error", "talk_at", "talk_changed"]) if (!runCols.some((x) => x.name === c)) db.exec(`ALTER TABLE runs ADD COLUMN ${c} TEXT`);
+  db.exec("CREATE INDEX IF NOT EXISTS runs_talk ON runs(talk_id) WHERE talk_id IS NOT NULL");
   return db;
 }
 
@@ -198,6 +202,7 @@ const toRun = (r: Row): Run => ({
   id: r.id as number, todoId: r.todo_id as number, status: r.status as Run["status"], prompt: r.prompt as string, output: r.output as string,
   error: (r.error as string | null) ?? null, callId: (r.call_id as number | null) ?? null, model: (r.model as string | null) ?? null,
   costUsd: (r.cost_usd as number | null) ?? null, startedAt: r.started_at as string, finishedAt: (r.finished_at as string | null) ?? null,
+  talk: r.talk_id ? { id: r.talk_id as string, url: (r.talk_url as string | null) ?? "", state: r.talk_state as RunTalk["state"], ...(r.talk_error ? { error: r.talk_error as string } : {}) } : null,
 });
 
 // ---- validation, shared by the API, the chat actions and the CLI
@@ -678,8 +683,8 @@ export function undoTodos(db: Database, items: { id: number; version?: number }[
  */
 export function changeMark(db: Database): string {
   const r = db.query(`SELECT (SELECT count(*) FROM todos) AS n, (SELECT max(updated_at) FROM todos) AS u, (SELECT total(position * id) FROM todos) AS p,
-    (SELECT max(id) FROM todo_events) AS e, (SELECT max(at) FROM todo_events) AS a`).get() as { n: number; u: string | null; p: number; e: number | null; a: string | null };
-  return [r.n, r.u ?? "", r.p, r.e ?? 0, r.a ?? ""].join("|");
+    (SELECT max(id) FROM todo_events) AS e, (SELECT max(at) FROM todo_events) AS a, (SELECT max(talk_changed) FROM runs WHERE talk_id IS NOT NULL) AS t`).get() as { n: number; u: string | null; p: number; e: number | null; a: string | null; t: string | null };
+  return [r.n, r.u ?? "", r.p, r.e ?? 0, r.a ?? "", r.t ?? ""].join("|");
 }
 
 export function reorderTodos(db: Database, ids: number[]): void {
@@ -727,9 +732,71 @@ export function runningRun(db: Database, todoId: number): Run | null {
   const r = db.query("SELECT * FROM runs WHERE todo_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1").get(todoId) as Row | null;
   return r ? toRun(r) : null;
 }
-/** Runs left `running` by a crash are closed on boot so a todo can be executed again. */
+/** Runs left `running` by a crash are closed on boot so a todo can be executed again; a conversation goes on in ai-space without this process. */
 export function abandonRuns(db: Database): number {
-  const rows = db.query("SELECT * FROM runs WHERE status = 'running'").all() as Row[];
+  const rows = db.query("SELECT * FROM runs WHERE status = 'running' AND talk_id IS NULL").all() as Row[];
   for (const r of rows) finishRun(db, r.id as number, { ok: false, output: r.output as string, error: "abandoned: the service restarted" });
   return rows.length;
+}
+
+// ---- runs that are conversations in ai-space (src/talks.ts)
+
+type TalkNow = RunTalk & { summary: string; updatedAt: string };
+const runStatusOf = (state: RunTalk["state"]): Run["status"] => (state === "working" || state === "needs-you" ? "running" : state === "failed" ? "error" : "ok");
+
+export function createTalkRun(db: Database, todoId: number, prompt: string, model: string | null, talk: TalkNow): Run {
+  return db.transaction(() => {
+    const run = createRun(db, todoId, prompt, model, { talk: talk.id });
+    db.query("UPDATE runs SET talk_id = ?, talk_url = ?, talk_state = 'working', talk_at = '', talk_changed = ? WHERE id = ?").run(talk.id, talk.url, now(), run.id);
+    return syncTalkRun(db, run.id, talk).run;
+  })();
+}
+/** The run a conversation is, if this app has one for it. */
+export function runOfTalk(db: Database, talkId: string): Run | null {
+  const r = db.query("SELECT * FROM runs WHERE talk_id = ?").get(talkId) as Row | null;
+  return r ? toRun(r) : null;
+}
+/** The newest conversation of a todo, whatever became of it. */
+export function latestTalkRun(db: Database, todoId: number): Run | null {
+  const r = db.query("SELECT * FROM runs WHERE todo_id = ? AND talk_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(todoId) as Row | null;
+  return r ? toRun(r) : null;
+}
+/** Each todo's newest conversation, for the list's rows. */
+export function latestTalks(db: Database): Map<number, RunTalk> {
+  const rows = db.query("SELECT * FROM runs WHERE id IN (SELECT max(id) FROM runs WHERE talk_id IS NOT NULL GROUP BY todo_id)").all() as Row[];
+  return new Map(rows.map((r) => [r.todo_id as number, toRun(r).talk!]));
+}
+/** The conversations worth asking after: as many as ai-space lists, newest first. */
+export function followedRuns(db: Database): Run[] {
+  return (db.query("SELECT * FROM runs WHERE talk_id IS NOT NULL ORDER BY id DESC LIMIT 200").all() as Row[]).map(toRun);
+}
+/**
+ * Bring a run to how its conversation is now. `ended`: an answer came since the last look, the first or a later one (the
+ * person may go on with an ended conversation). A read that finds nothing new writes nothing.
+ */
+export function syncTalkRun(db: Database, id: number, t: TalkNow): { run: Run; ended: boolean } {
+  return db.transaction(() => {
+    const row = db.query("SELECT * FROM runs WHERE id = ?").get(id) as Row;
+    const before = toRun(row);
+    // One the person deleted takes nothing with it: the run keeps how it ended and what it said.
+    const gone = Boolean(t.error) && before.status !== "running";
+    // A new turn has said nothing yet: the last answer stands until there is another.
+    const output = t.summary || before.output;
+    // An ended conversation without a word in it was stopped before it said anything: not a result.
+    const silent = runStatusOf(t.state) === "ok" && !output;
+    const status = gone ? before.status : silent ? "error" : runStatusOf(t.state);
+    const error = gone ? before.error : status === "error" ? (t.error ?? (silent ? "it ended without an answer" : "the conversation's turn failed")) : null;
+    const url = t.url || (before.talk?.url ?? "");
+    if (before.talk!.state === t.state && before.status === status && before.output === output && before.error === error && before.talk!.url === url && before.talk!.error === t.error) return { run: before, ended: false };
+    // Between two looks a whole turn may have come and gone.
+    const ended = !gone && status !== "running" && (before.status !== status || (t.updatedAt > String(row.talk_at ?? "") && before.output !== output));
+    const at = now();
+    // The list shows the state, not the words: only a new state moves the change mark, or a talk at work would redraw the page all the time.
+    const changed = before.talk!.state !== t.state || before.status !== status ? at : (row.talk_changed as string | null);
+    const run = toRun(db.query("UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ?, talk_url = ?, talk_state = ?, talk_error = ?, talk_at = ?, talk_changed = ? WHERE id = ? RETURNING *")
+      .get(status, output, error, status === "running" ? null : ended ? at : before.finishedAt, url, t.state, t.error ?? null, t.updatedAt, changed, id) as Row);
+    if (ended) addEvent(db, run.todoId, status === "ok" ? "run-finished" : "run-failed", { runId: id, error, chars: run.output.length, talk: t.id });
+    else if (status === "running" && before.status !== "running") addEvent(db, run.todoId, "run-resumed", { runId: id, talk: t.id });
+    return { run, ended };
+  })();
 }
