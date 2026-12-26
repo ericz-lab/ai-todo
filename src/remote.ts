@@ -41,6 +41,7 @@ const ROUTES: [Method[], RegExp][] = [
   [["GET", "PUT"], /^\/api\/todos\/\d+\/plan$/],
   [["GET"], /^\/api\/todos\/\d+\/plan\/versions$/],
   [["POST"], /^\/api\/todos\/\d+\/execute$/],
+  [["POST"], /^\/api\/todos\/\d+\/talk$/],
   [["GET"], /^\/api\/todos\/\d+\/runs$/],
   [["GET"], /^\/api\/runs\/\d+$/],
   [["GET"], /^\/api\/execute\/models$/],

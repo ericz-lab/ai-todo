@@ -39,7 +39,7 @@ export type Todo = {
  * A todo as the page's list shows it (`GET /api/todos?fields=list`): no plan, no full notes, only
  * the first characters of the notes; the detail (`GET /api/todos/:id`) has the rest.
  */
-export type TodoSummary = Omit<Todo, "notes" | "plan" | "position" | "source" | "version"> & { notesExcerpt: string };
+export type TodoSummary = Omit<Todo, "notes" | "plan" | "position" | "source" | "version"> & { notesExcerpt: string; /** Its newest conversation in ai-space, null without one. */ talk?: RunTalk | null };
 
 /** How many todos each stage holds; `active` is what the active list shows (open and doing, not under a deferred parent). */
 export type StatusCounts = { active: number; review: number; deferred: number; done: number };
@@ -90,7 +90,11 @@ export type Run = {
   costUsd: number | null;
   startedAt: string;
   finishedAt: string | null;
+  /** The ai-space conversation the run is (src/talks.ts); null for one through the model service. */
+  talk: RunTalk | null;
 };
+/** `state` is ai-space's own word; `error`: the conversation did not start or is gone, so there is none to open. */
+export type RunTalk = { id: string; url: string; state: "working" | "needs-you" | "done" | "idle" | "failed"; error?: string };
 
 export const STATUSES: Status[] = ["open", "doing", "review", "deferred", "done", "dropped"];
 export const PRIORITIES: Priority[] = [0, 1, 2, 3];

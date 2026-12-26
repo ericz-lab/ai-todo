@@ -3,7 +3,8 @@
  * only, answer GET /healthz with 200, log to stdout, exit on SIGTERM within 10 seconds.
  *
  * Routes: the page (/), todos (/api/todos…), the AI entry (/api/ai/parse: free text to drafts;
- * /api/todos/:id/execute: one todo carried out by a full-mode agent run, streamed and stored as a run),
+ * /api/todos/:id/talk: a conversation in ai-space about one todo, stored as a run; /api/todos/:id/execute:
+ * the same through the model service, streamed, for the CLI, the sweep and an older ai-space),
  * the list's change mark (/api/changes, which the page polls to show changes made elsewhere, the
  * assistant's planner among them) and the panel widget (/api/widget). The page's assistant is
  * ai-space's (`/_space/assistant*`, served by the Space on this app's origin); it talks to the
@@ -21,10 +22,11 @@ import {
 } from "./ai.ts";
 import { appZone, config, databasePath } from "./config.ts";
 import {
-  appendRecord, listRecords, abandonRuns, addEvent, cleanDraft, cleanParent, cleanRecordTime, ConflictError, countTodos, createRun, createTodo, cursorOf, deleteTodo, editRecord, finishRun, getPlanVersion, getRun, getTodo,
-  changeMark, listEvents, listPlanVersions, listRecordRevisions, listRuns, listSubtasks, listTodos, listTodoSummaries, openDb, projectCounts, reorderTodos, reviewTodo, runningRun, setPlan, statusCounts, tagCounts, undoTodos, updateTodo,
+  appendRecord, listRecords, abandonRuns, addEvent, cleanDraft, cleanParent, cleanRecordTime, ConflictError, countTodos, createRun, createTalkRun, createTodo, cursorOf, deleteTodo, editRecord, finishRun, getPlanVersion, getRun, getTodo,
+  changeMark, latestTalkRun, latestTalks, listEvents, listPlanVersions, listRecordRevisions, listRuns, listSubtasks, listTodos, listTodoSummaries, openDb, projectCounts, reorderTodos, reviewTodo, runningRun, runOfTalk, setPlan, statusCounts, tagCounts, undoTodos, updateTodo,
 } from "./db.ts";
 import { itemState, type CardItemState } from "./cards.ts";
+import { followTalks, levelOf, refOf, talkClient, talkText, talkTitle } from "./talks.ts";
 import { STATUSES, type Draft, type Patch, type Run, type Source, type Status, type Todo } from "./types.ts";
 import { completionsByDay, widgetAction, widgetPayload } from "./widget.ts";
 import { createSweeper, listSweeps, SWEEP_MAX_RUNS, type SweepTrigger } from "./sweep.ts";
@@ -51,6 +53,8 @@ export interface ServerOptions {
   sweepMaxRuns?: number;
   /** What a `code` run the sweep starts may do (TODO_SWEEP_PERMISSION); acceptEdits when unset, `default` is read-only. */
   sweepPermission?: string;
+  /** How often a conversation that is going is read from ai-space; 4 s when unset. */
+  talkPollMs?: number;
   now?: () => Date;
   /** This machine's SPACE_NAME, the peers running ai-todo and how to reach one; absent: this machine only. */
   machine?: string;
@@ -174,7 +178,9 @@ export function createServer(opts: ServerOptions) {
     // One row past the page tells whether there is another.
     const rows = (lean ? listTodoSummaries : listTodos)(db, { ...filter, limit: limit === undefined ? undefined : limit + 1 });
     const more = limit !== undefined && rows.length > limit;
-    const todos = more ? rows.slice(0, limit) : rows;
+    const page = more ? rows.slice(0, limit) : rows;
+    const talkOf = lean ? latestTalks(db) : null;
+    const todos = talkOf ? page.map((t) => ({ ...t, talk: talkOf.get(t.id) ?? null })) : page;
     const scope = status === "deferred" || status === "review" ? status : "active";
     return {
       ok: true, todos,
@@ -276,11 +282,66 @@ export function createServer(opts: ServerOptions) {
     return json({ ok: true, drafts, call: r.call });
   };
 
+  /** A finished run hands the work to the person: open or doing becomes review (验收); a failure changes nothing. */
+  const handOver = (run: Run, origin: Record<string, unknown> = {}) => {
+    if (run.status !== "ok" || !autoReview) return;
+    const current = getTodo(db, run.todoId);
+    if (!current || (current.status !== "open" && current.status !== "doing")) return;
+    try { changeTodo(run.todoId, { status: "review" }, "ai", { runId: run.id, ...origin }); } catch (e) { log(`review #${run.todoId}: ${(e as Error).message}`); }
+  };
+
+  /**
+   * What a run may do: the request's own choice; else research reads only and anything else gets this machine's default.
+   * Undefined sends no write tier.
+   */
+  const permissionOf = (ask: { kind?: ExecuteKind; permission?: ExecutePermission | "default" }): ExecutePermission | undefined =>
+    ask.permission !== undefined ? (ask.permission === "default" ? undefined : ask.permission) : ask.kind === "research" ? undefined : executePermission;
+
+  // ---- AI 执行 as a conversation in ai-space (src/talks.ts)
+
+  const talks = spaceApiUrl && spaceAppToken ? talkClient(spaceApiUrl, spaceAppToken) : null;
+  const follow = talks ? followTalks({ db, client: talks, onEnd: (run) => handOver(run), log, everyMs: opts.talkPollMs }) : null;
+  follow?.schedule();
+  /** Starts on their way, so two presses at once make one conversation. */
+  const starting = new Map<number, Promise<Response>>();
+
+  /**
+   * POST /api/todos/:id/talk: the todo's conversation. The one there is (`created: false`), or a new one when there is
+   * none or `again` asks for it. `run: null` when it cannot be one (`reason`): the page then runs it the old way.
+   */
+  const talkAbout = async (req: Request, id: number): Promise<Response> => {
+    const todo = getTodo(db, id);
+    if (!todo) return fail("no such todo", 404);
+    if (!talks) return fail("the AI is not configured (SPACE_API_URL, SPACE_APP_TOKEN)", 502);
+    const b = await body(req);
+    const ask = askOf(b);
+    if (typeof ask === "string") return fail(ask);
+    const under = starting.get(id);
+    if (under) return (await under).clone();
+    const busy = runningRun(db, id);
+    const there = busy && !busy.talk ? busy : latestTalkRun(db, id);
+    // One that never started, or is gone, is nothing to go back to. A run of the old way in flight is watched, not doubled.
+    if (there && !(there.talk ? b.again === true || there.talk.error : there.status !== "running")) return json({ ok: true, run: there, created: false });
+    const start = (async (): Promise<Response> => {
+      const text = talkText(todo, { now: now(), timezone: tz(b.timezone), lang: langOf(b.lang), extra: ask.extra, kind: ask.kind, parent: todo.parentId ? getTodo(db, todo.parentId) : null, subtasks: listSubtasks(db, id), records: listRecords(db, id, 5) });
+      if (text === null) return json({ ok: true, run: null, reason: "too-long" });
+      const chosen = ask.model || executeModel;
+      const r = await talks.start({ ref: refOf(id), title: talkTitle(todo), text, model: chosen, permission: levelOf(permissionOf(ask)) });
+      if (!r.ok) return r.status === 404 ? json({ ok: true, run: null, reason: "no-talks" }) : fail(r.error, r.status);
+      // The same words again while the first question waits: ai-space answers with the conversation it has.
+      const run = runOfTalk(db, r.talk.id) ?? createTalkRun(db, id, text, chosen, r.talk);
+      follow!.schedule();
+      log(`talk about #${id}, run ${run.id}: ${r.talk.state}`);
+      return json({ ok: true, run, created: true });
+    })();
+    starting.set(id, start);
+    try { return (await start).clone(); } finally { starting.delete(id); }
+  };
+
   /** Start the model on a todo; the run is stored first and finished whatever the page does. */
   /** `origin` goes into the run's `run-started` and `review` events: what started it when not the person (`via: sweep`). */
   const startExecution = (todo: Todo, extra: string, timezone: string, answerLang = lang, ask: { kind?: ExecuteKind; permission?: ExecutePermission | "default"; model?: string; origin?: Record<string, unknown> } = {}): Live => {
-    // What the run may do: the request's own choice; else research reads only and anything else gets this machine's default.
-    const permission = ask.permission !== undefined ? (ask.permission === "default" ? undefined : ask.permission) : ask.kind === "research" ? undefined : executePermission;
+    const permission = permissionOf(ask);
     // `todo` carries the plan; executePrompt cuts it (and the parent's) to what a prompt can hold.
     const prompt = executePrompt(todo, { now: now(), timezone, lang: answerLang, extra, kind: ask.kind, parent: todo.parentId ? getTodo(db, todo.parentId) : null, subtasks: listSubtasks(db, todo.id), records: listRecords(db, todo.id, 5) });
     const run = createRun(db, todo.id, prompt, null, ask.origin);
@@ -302,13 +363,7 @@ export function createServer(opts: ServerOptions) {
       } catch (e) {
         finished = finishRun(db, run.id, { ok: false, output: l.text, error: (e as Error).message });
       }
-      // A finished run hands the work to the person: open or doing becomes review (验收); a failure changes nothing.
-      if (finished!.status === "ok" && autoReview) {
-        const current = getTodo(db, todo.id);
-        if (current && (current.status === "open" || current.status === "doing")) {
-          try { changeTodo(todo.id, { status: "review" }, "ai", { runId: run.id, ...ask.origin }); } catch (e) { log(`review #${todo.id}: ${(e as Error).message}`); }
-        }
-      }
+      handOver(finished!, ask.origin);
       l.run = finished!;
       l.done = { ok: finished!.status === "ok", run: finished!, error: finished!.error ?? undefined };
       l.emit(l.done.ok ? "done" : "error", { ok: l.done.ok, run: finished!, error: l.done.error });
@@ -342,6 +397,15 @@ export function createServer(opts: ServerOptions) {
     return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "x-accel-buffering": "no" } });
   };
 
+  /** What a request asks of a run, or why it cannot be. */
+  const askOf = (b: Record<string, unknown>): { extra: string; kind?: ExecuteKind; permission?: ExecutePermission | "default"; model?: string } | string => {
+    if (b.kind !== undefined && !(EXECUTE_KINDS as readonly unknown[]).includes(b.kind)) return `kind must be one of ${EXECUTE_KINDS.join(", ")}`;
+    if (b.permission !== undefined && b.permission !== "default" && !(EXECUTE_PERMISSIONS as readonly unknown[]).includes(b.permission)) return `permission must be default or one of ${EXECUTE_PERMISSIONS.join(", ")}`;
+    // A run works on this machine, so its model is one of this machine's: `runtime/tier` or a model id, never `machine:`.
+    if (b.model !== undefined && b.model !== "" && (typeof b.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(b.model))) return "model must be runtime/tier or a model id of this machine";
+    return { extra: String(b.extra ?? "").slice(0, 4000), kind: b.kind as ExecuteKind | undefined, permission: b.permission as ExecutePermission | "default" | undefined, model: (b.model as string | undefined) || undefined };
+  };
+
   const execute = async (req: Request, id: number): Promise<Response> => {
     if (!model) return fail("the AI is not configured (SPACE_API_URL, SPACE_APP_TOKEN)", 502);
     const todo = getTodo(db, id);
@@ -349,18 +413,16 @@ export function createServer(opts: ServerOptions) {
     const b = await body(req);
     const detached = new URL(req.url).searchParams.get("detach") === "1";
     const running = runningRun(db, id);
+    if (running?.talk) return fail(`a conversation about this task is going in ai-space${running.talk.url ? `: ${running.talk.url}` : ""}`, 409);
     if (running) {
       const l = live.get(running.id);
       if (l) return detached ? json({ ok: true, run: l.run }) : streamRun(l, req);
       // A run left over from a crash: close it and go on.
       finishRun(db, running.id, { ok: false, output: "", error: "abandoned: the service restarted" });
     }
-    const extra = String(b.extra ?? "").slice(0, 4000);
-    if (b.kind !== undefined && !(EXECUTE_KINDS as readonly unknown[]).includes(b.kind)) return fail(`kind must be one of ${EXECUTE_KINDS.join(", ")}`, 400);
-    if (b.permission !== undefined && b.permission !== "default" && !(EXECUTE_PERMISSIONS as readonly unknown[]).includes(b.permission)) return fail(`permission must be default or one of ${EXECUTE_PERMISSIONS.join(", ")}`, 400);
-    // A run works on this machine, so its model is one of this machine's: `runtime/tier` or a model id, never `machine:`.
-    if (b.model !== undefined && b.model !== "" && (typeof b.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(b.model))) return fail("model must be runtime/tier or a model id of this machine");
-    const l = startExecution(todo, extra, tz(b.timezone), langOf(b.lang), { kind: b.kind as ExecuteKind | undefined, permission: b.permission as ExecutePermission | "default" | undefined, model: (b.model as string | undefined) || undefined });
+    const ask = askOf(b);
+    if (typeof ask === "string") return fail(ask);
+    const l = startExecution(todo, ask.extra, tz(b.timezone), langOf(b.lang), ask);
     // Detached (a page on another machine, through the bus, which cannot stream): the run, then GET /api/runs/:id.
     return detached ? json({ ok: true, run: l.run }) : streamRun(l, req);
   };
@@ -368,22 +430,24 @@ export function createServer(opts: ServerOptions) {
   /**
    * The models a run may use here, for the page's dialog: this machine's runtime/tier pairs whose runtime can
    * carry a full-mode run (Claude Code or Codex, running locally), read from ai-space; `default` is the configured one.
+   * `talks`: this machine's ai-space can hold the run as a conversation (`POST /api/todos/:id/talk`).
    */
   const executeModels = async (): Promise<Response> => {
-    if (!spaceApiUrl || !spaceAppToken) return json({ ok: true, default: executeModel, options: [] });
+    if (!spaceApiUrl || !spaceAppToken) return json({ ok: true, default: executeModel, options: [], talks: false });
     const read = async <T>(path: string): Promise<T | null> => {
       try {
         const r = await fetch(`${spaceApiUrl}${path}`, { headers: { authorization: `Bearer ${spaceAppToken}` }, signal: AbortSignal.timeout(8_000) });
         return r.ok ? ((await r.json()) as T) : null;
       } catch { return null; }
     };
-    const [status, tiers] = await Promise.all([
+    const [canTalk, status, tiers] = await Promise.all([
+      talks!.available(),
       read<{ runtimes?: { name: string; kind: string; backend: string }[] }>("/api/model/status"),
       read<{ models?: { value: string; runtime: string; tier: string; model: string; unavailable?: string }[] }>("/api/tasks/models"),
     ]);
     const full = new Set((status?.runtimes ?? []).filter((r) => (r.kind === "claude-code" || r.kind === "codex-cli") && r.backend === "local").map((r) => r.name));
     const options = (tiers?.models ?? []).filter((m) => full.has(m.runtime) && !m.unavailable).map(({ value, runtime, tier, model }) => ({ value, runtime, tier, model }));
-    return json({ ok: true, default: executeModel, options });
+    return json({ ok: true, default: executeModel, options, talks: canTalk });
   };
 
   /** One run as it stands: the text so far while it is in flight, its end once it is over. */
@@ -392,6 +456,7 @@ export function createServer(opts: ServerOptions) {
     if (l) return json({ ok: true, run: l.done?.run ?? l.run, text: l.text, done: l.done });
     const run = getRun(db, id);
     if (!run) return fail("no such run", 404);
+    if (run.talk) void follow?.look();
     return json({ ok: true, run, text: run.output, done: run.status === "running" ? null : { ok: run.status === "ok", run, ...(run.error ? { error: run.error } : {}) } });
   };
 
@@ -800,6 +865,7 @@ export function createServer(opts: ServerOptions) {
         },
       },
       "/api/todos/:id/execute": { POST: (req) => { const id = idOf(req.params.id); return id ? execute(req, id) : fail("no such todo", 404); } },
+      "/api/todos/:id/talk": { POST: (req) => { const id = idOf(req.params.id); return id ? talkAbout(req, id) : fail("no such todo", 404); } },
       "/api/todos/:id/runs": { GET: (req) => { const id = idOf(req.params.id); return id ? json({ ok: true, runs: listRuns(db, id) }) : fail("no such todo", 404); } },
       "/api/runs/:id": { GET: (req) => { const id = idOf(req.params.id); return id ? runNow(id) : fail("no such run", 404); } },
       "/api/runs/:id/stream": {
@@ -808,7 +874,7 @@ export function createServer(opts: ServerOptions) {
 
       "/api/ai/parse": { POST: parse },
       // A mark that moves whenever the list, a record or a plan changes (src/db.ts `changeMark`): the page polls it.
-      "/api/changes": { GET: () => json({ ok: true, mark: changeMark(db) }) },
+      "/api/changes": { GET: () => { void follow?.look(); return json({ ok: true, mark: changeMark(db) }); } },
     },
     fetch: async (req) => {
       const url = new URL(req.url);
@@ -832,7 +898,7 @@ export function createServer(opts: ServerOptions) {
   });
 
   selfPort = server.port ?? 0;
-  return { server, startExecution, live, sweeper };
+  return { server, startExecution, live, sweeper, follow };
 }
 
 if (import.meta.main) {

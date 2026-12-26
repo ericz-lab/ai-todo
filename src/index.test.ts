@@ -189,7 +189,7 @@ describe("service", () => {
     expect((await run({ kind: "research", permission: "bypassPermissions" })).body!.permissionMode).toBe("bypassPermissions");
     expect((await run({ permission: "default" })).body!).not.toHaveProperty("permissionMode");
     // The model of a run: one of this machine's that can carry a full-mode run; the dialog lists them.
-    expect((await j("/api/execute/models")).body).toEqual({ ok: true, default: "claude/intermediate", options: [{ value: "claude/basic", runtime: "claude", tier: "basic", model: "haiku" }] });
+    expect((await j("/api/execute/models")).body).toEqual({ ok: true, default: "claude/intermediate", options: [{ value: "claude/basic", runtime: "claude", tier: "basic", model: "haiku" }], talks: false });
     expect((await run({ kind: "research", model: "claude/basic" })).body!.model).toBe("claude/basic");
     expect((await run({ model: "" })).body!.model).toBe("claude/intermediate");
     expect((await run({ model: "david:codex/basic" })).status).toBe(400);
