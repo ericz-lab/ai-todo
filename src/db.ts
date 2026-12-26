@@ -678,7 +678,7 @@ export function undoTodos(db: Database, items: { id: number; version?: number }[
  * A mark of the list as it stands, which moves whenever anything the page shows changes: a todo added,
  * edited, moved, reordered or deleted, a record or a plan written (every change writes or touches a
  * `todo_events` row, and an edit coalesced into the last event moves its `at`). The page polls it
- * (`GET /api/changes`) to show changes made elsewhere, such as the assistant's planner through the CLI.
+ * (`GET /api/changes`) to show changes made elsewhere, such as the planner's through the CLI.
  * Opaque: compare for equality only.
  */
 export function changeMark(db: Database): string {

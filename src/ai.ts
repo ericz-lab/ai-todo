@@ -1,7 +1,7 @@
 /**
  * Everything the AI entry needs: the model-service client, the two prompts (parse free text into
  * drafts, execute one todo) and the reader of what the parse call sends back (a JSON array of
- * drafts). The page's assistant is ai-space's, talking to the planner agent (agents/planner.md).
+ * drafts). Conversations with the planner agent (agents/planner.md) are ai-space's.
  */
 import { cleanDraft } from "./db.ts";
 import type { Draft, Todo, OperationRecord } from "./types.ts";

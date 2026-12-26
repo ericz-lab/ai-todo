@@ -2,8 +2,7 @@
  * AI 待办: only what is specific to this app, on the Space Tiles kit (web/kit.css, then the space's
  * /_space/ui.css; ai-space docs/ui-kit.md). Tokens and sp- classes come from the kit; the rules here
  * use its tokens and define no colour of their own. The list tile stacks its rows when it is narrow
- * (a container query), so the page never scrolls sideways. The AI column holds ai-space's assistant,
- * mounted inline in a shadow root of its own; the page only gives it its place.
+ * (a container query), so the page never scrolls sideways.
  */
 
 /* Layers: the kit copy, then the space's /_space/ui.css (added by the page at runtime), then this app. */
@@ -209,16 +208,6 @@ body.modal-open { overflow:hidden }
   .todo.sub::before { left:14px }
   .grp .sp-gh { padding:12px 12px 2px 16px }
 }
-
-/* ---- the AI column: ai-space's assistant, mounted inline (its own shadow root follows the page's theme and language) */
-.sp-aside-head .sp-tt { flex:none }
-/* Whose list the assistant changes, when there is more than one machine; amber when it is not the list shown. */
-.ai-on { margin:0;padding:0 12px 8px;color:var(--muted);font-size:12px;line-height:1.4 }
-.ai-on.warn { color:var(--warn-tx) }
-.ai-body { flex:1;min-height:0;display:flex;flex-direction:column;padding:0 12px 12px }
-.ai-body > * { flex:1;min-height:0 }
-.ai-off { flex:none;padding:30px 12px;text-align:center }
-@media (max-width: 759px) { .ai-body { padding-bottom:max(12px, env(safe-area-inset-bottom)) } }
 
 /* ---- the detail: a modal in the kit's dialog look (surface, hairline, tile radius) */
 .modal { position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:5vh 12px;overflow-y:auto;overscroll-behavior:contain;background:rgba(0,0,0,.32) }

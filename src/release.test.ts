@@ -52,3 +52,16 @@ test("space.release.yaml survives Bun's YAML round trip", async () => {
   const release = await read("space.release.yaml");
   expect(Bun.YAML.parse(Bun.YAML.stringify(release))).toEqual(release);
 });
+
+// The one way to the AI is ai-space's New conversation, with the first agent the app declares: no chat of the app's own.
+test("the app declares the planner and no assistant on its page", async () => {
+  for (const file of ["space.yaml", "space.release.yaml"]) {
+    const m = (await read(file)) as { assistant?: unknown; i18n: { zh: Record<string, unknown> }; agents: { name: string; tools: string[] }[] };
+    expect(m.assistant).toBeUndefined();
+    expect(m.i18n.zh.assistant).toBeUndefined();
+    expect(m.agents.map((a) => a.name)).toEqual(["planner"]);
+    expect(m.agents[0]!.tools).toContain("Bash(bun src/cli.ts *)");
+  }
+  const page = await Bun.file(join(root, "web/index.html")).text() + await Bun.file(join(root, "web/app.ts")).text();
+  expect(page).not.toContain("/_space/assistant");
+});
