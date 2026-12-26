@@ -12,9 +12,12 @@ import { moveRow, scopeOf, type Counts } from "./tally.ts";
 type Status = "open" | "doing" | "review" | "deferred" | "done" | "dropped";
 type Todo = { id: number; title: string; notes: string; plan: string; planVersion: number; status: Status; priority: 0 | 1 | 2 | 3; due: string | null; tags: string[]; project: string | null; source: string; parentId: number | null; subtasks: { total: number; done: number }; createdAt: string; updatedAt: string; doneAt: string | null };
 /** A row of the list (`GET /api/todos?fields=list`): no plan, the notes cut to an excerpt; the detail has the rest. */
-type Item = Omit<Todo, "notes" | "plan" | "position" | "source"> & { notesExcerpt: string; m?: string };
+type Item = Omit<Todo, "notes" | "plan" | "position" | "source"> & { notesExcerpt: string; m?: string; talk?: RunTalk | null };
 type ListAnswer = { todos: Item[]; tags: { tag: string; n: number }[]; projects: { project: string; n: number }[]; counts: Counts; total?: number; nextBefore?: string | null; trend?: { t: string; v: number }[] };
-type Run = { id: number; todoId: number; status: "running" | "ok" | "error"; output: string; error: string | null; model: string | null; costUsd: number | null; startedAt: string; finishedAt: string | null };
+/** The conversation in ai-space a run is (src/talks.ts). `error`: it never started, or is gone. */
+type RunTalk = { id: string; url: string; state: "working" | "needs-you" | "done" | "idle" | "failed"; error?: string };
+/** `talk` is absent from a machine on an older version. */
+type Run = { id: number; todoId: number; status: "running" | "ok" | "error"; output: string; error: string | null; model: string | null; costUsd: number | null; startedAt: string; finishedAt: string | null; talk?: RunTalk | null };
 type TodoEvent = { id: number; kind: string; data: Record<string, unknown>; at: string };
 type OperationRecord = { attachments?: { key: string; name: string }[]; id: number; todoId: number; content: string; source: string; createdAt: string; revision: number; editedAt: string | null };
 type PlanMeta = { version: number; source: string; createdAt: string };
@@ -30,7 +33,7 @@ type SpaceAssistantApi = {
   refreshContext(): void;
   offerSelection(text: string): void;
 };
-declare global { interface Window { SpaceAssistant?: SpaceAssistantApi } }
+declare global { interface Window { SpaceAssistant?: SpaceAssistantApi; /** `/_space/talk.js` (ai-space docs/talks.md): absent on an older ai-space and on the app's own port. */ spaceTalk?: { open(id: string): void } } }
 
 const $ = <T extends HTMLElement>(sel: string, root: ParentNode = document): T => root.querySelector(sel) as T;
 const el = (html: string): HTMLElement => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild as HTMLElement; };
@@ -219,7 +222,19 @@ let seg: Seg = "";
  */
 const aiRuns = new Map<string, number>();
 const runKey = (id: number, m = at()) => `${m}#${id}`;
-const rowRunning = (t: Item) => aiRuns.has(runKey(t.id, t.m ?? via));
+/** A todo's conversation in ai-space, unless it never started or is gone: there is none to open then. */
+const talkOf = (t: Pick<Item, "talk">): RunTalk | null => (t.talk && !t.talk.error ? t.talk : null);
+const going = (t: RunTalk | null) => t?.state === "working" || t?.state === "needs-you";
+const rowRunning = (t: Item) => aiRuns.has(runKey(t.id, t.m ?? via)) || going(talkOf(t));
+/**
+ * Show a conversation: beside the app in Space, else in a tab. One of another machine is on that machine's panel,
+ * which its address names; this Space would look for its id among its own.
+ */
+function showTalk(talk: RunTalk, m: string) {
+  if (!m && window.spaceTalk) window.spaceTalk.open(talk.id);
+  else if (talk.url) window.open(talk.url, "_blank", "noopener");
+  else toast(L("这个对话没有可以打开的地址，请到 Space 里看", "This conversation has no address to open; see it in Space"));
+}
 const els = { list: $("#list"), side: $("#side"), rail: $("#rail"), scrim: $("#scrim"), chat: $("#chat"), detail: $("#detail") };
 $("#tz").textContent = TZ;
 
@@ -309,7 +324,7 @@ async function load() {
   markBusy();
   if (asking.length < ask.length) draw();
   await Promise.all(asking.map((m) => readInto(seq, m)));
-  if (seq === loadSeq) void checkRuns();
+  if (seq === loadSeq) { void checkRuns(); if (!pollTimer && !polling) schedulePoll(); }
 }
 /** 重试 on a machine's row: ask it again (an offline one too: it may be back before ai-space has seen it). */
 function retryMachine(m: string) {
@@ -702,7 +717,11 @@ function renderList() {
     };
     // 开始做 / 返回待办, as in the detail: in progress counts under 今天, so setStatus redraws the left column too.
     row.querySelector<HTMLElement>("[data-op=start]")?.addEventListener("click", () => { pick(); void setStatus(id, row.classList.contains("doing") ? "open" : "doing"); });
-    row.querySelector<HTMLElement>("[data-op=run]")?.addEventListener("click", () => void open(true));
+    row.querySelector<HTMLElement>("[data-op=run]")?.addEventListener("click", () => {
+      const m = allMode() ? (row.dataset.m ?? "") : via;
+      const talk = talkOf(todos.find((t) => t.id === id && (t.m ?? via) === m) ?? {});
+      if (talk) showTalk(talk, m); else void open(true);
+    });
     row.querySelector<HTMLElement>("[data-op=edit]")?.addEventListener("click", () => void open());
     row.querySelector<HTMLElement>("[data-op=accept]")?.addEventListener("click", () => { pick(); void verdict(id, "accept"); });
     row.querySelector<HTMLElement>("[data-op=reject]")?.addEventListener("click", () => void open().then(() => openReject()));
@@ -746,10 +765,24 @@ $("#new-todo").onclick = async () => {
   input?.scrollIntoView({ block: "nearest" });
   input?.focus();
 };
+/** A conversation's state, the same words on the row and in the detail. */
+function talkBadge(t: RunTalk): string {
+  // It never started (the person said no, say) or is gone: nothing failed at the task.
+  if (t.error) return `<span class="sp-badge off">${L("没有对话", "No conversation")}</span>`;
+  if (t.state === "working") return `<span class="sp-badge ai live">${L("AI 执行中", "AI running")}</span>`;
+  if (t.state === "needs-you") return `<span class="sp-badge warn">${L("等你回应", "Needs you")}</span>`;
+  if (t.state === "failed") return `<span class="sp-badge bad">${L("AI 没做完", "AI failed")}</span>`;
+  return `<span class="sp-badge ok">${L("AI 已完成", "AI finished")}</span>`;
+}
 /** A row's state in words: the badge, and for a task in review the verdict buttons. */
 function statusHtml(t: Item, late: boolean): string {
+  const open = t.status === "open" || t.status === "doing";
+  // The conversation comes first while it goes on, also about a task in review the person took up again.
+  if (going(talkOf(t))) return talkBadge(talkOf(t)!);
   if (t.status === "review") return `<span class="sp-badge warn">${L("待验收", "In review")}</span>`;
   if (rowRunning(t)) return `<span class="sp-badge ai live">${L("AI 执行中", "AI running")}</span>`;
+  // `done` is an answer nobody has read yet; once read, the task's own state is what counts again.
+  if (open && (talkOf(t)?.state === "failed" || talkOf(t)?.state === "done")) return talkBadge(talkOf(t)!);
   if (t.status === "doing") return `<span class="sp-badge run">${L("进行中", "In progress")}</span>`;
   if (late) return `<span class="sp-badge bad">${L("已过期", "Overdue")}</span>`;
   if (t.status === "deferred") return `<span class="sp-badge off">${L("暂不处理", "Deferred")}</span>`;
@@ -777,7 +810,7 @@ function rowHtml(t: Item, nested = false): string {
     <div class="c-pri">${pri}</div>
     <div class="c-proj">${t.project ? esc(t.project) : `<span class="dash">—</span>`}</div>
     <div class="c-st">${statusHtml(t, late)}${review ? `<span class="verdict"><button type="button" class="sp-btn sm" data-op="accept" title="${L("验收通过，标为完成", "Accept and mark done")}">${L("通过", "Accept")}</button><button type="button" class="sp-btn ghost sm" data-op="reject" title="${L("验收不通过，写明原因后退回", "Not accepted: say why and send it back")}">${L("退回", "Send back")}</button></span>` : ""}</div>
-    ${review ? "" : `<div class="ops">${t.status === "open" || t.status === "doing" ? `<button type="button" class="sp-btn sm" data-op="start" title="${t.status === "doing" ? L("不再进行中，放回待办", "No longer in progress: put it back to open") : L("标为进行中", "Mark it in progress")}">${t.status === "doing" ? L("返回待办", "Back to open") : L("开始做", "Start")}</button>` : ""}<button type="button" class="sp-btn sm" data-op="run" title="${L("交给 AI 智能体执行：先选仅调研还是写代码，以及权限", "Hand it to an AI agent: choose research or code, and what it may do")}"><span class="spark" aria-hidden="true">✦</span>${L("执行", "Run")}</button><button type="button" class="sp-btn sm" data-op="edit">${L("详情", "Open")}</button></div>`}
+    ${review ? "" : `<div class="ops">${t.status === "open" || t.status === "doing" ? `<button type="button" class="sp-btn sm" data-op="start" title="${t.status === "doing" ? L("不再进行中，放回待办", "No longer in progress: put it back to open") : L("标为进行中", "Mark it in progress")}">${t.status === "doing" ? L("返回待办", "Back to open") : L("开始做", "Start")}</button>` : ""}<button type="button" class="sp-btn sm" data-op="run" title="${talkOf(t) ? L("打开这条任务的对话", "Open this task's conversation") : L("交给 AI 智能体执行：先选仅调研还是写代码，以及权限", "Hand it to an AI agent: choose research or code, and what it may do")}"><span class="spark" aria-hidden="true">✦</span>${talkOf(t) ? L("对话", "Talk") : L("执行", "Run")}</button><button type="button" class="sp-btn sm" data-op="edit">${L("详情", "Open")}</button></div>`}
   </div>`;
 }
 /**
@@ -834,7 +867,7 @@ const d = {
   done: $<HTMLInputElement>("#d-done"), title: $<HTMLInputElement>("#d-title"), due: $<HTMLInputElement>("#d-due"), priority: $<HTMLSelectElement>("#d-priority"),
   project: $<HTMLInputElement>("#d-project"), tags: $<HTMLInputElement>("#d-tags"), notes: $<HTMLTextAreaElement>("#d-notes"), notesView: $("#d-notes-view"), extra: $<HTMLInputElement>("#d-extra"),
   records: $("#d-records"), recordContent: $<HTMLTextAreaElement>("#d-record-content"), recordAdd: $<HTMLButtonElement>("#d-record-add"), recordMore: $<HTMLButtonElement>("#d-record-more"),
-  runs: $("#d-runs"), events: $("#d-events"), execute: $<HTMLButtonElement>("#d-execute"), doing: $<HTMLButtonElement>("#d-doing"), defer: $<HTMLButtonElement>("#d-defer"),
+  runs: $("#d-runs"), events: $("#d-events"), execute: $<HTMLButtonElement>("#d-execute"), again: $<HTMLButtonElement>("#d-again"), doing: $<HTMLButtonElement>("#d-doing"), defer: $<HTMLButtonElement>("#d-defer"),
   review: $<HTMLButtonElement>("#d-review"), accept: $<HTMLButtonElement>("#d-accept"), reject: $<HTMLButtonElement>("#d-reject"),
   rejectBox: $("#d-reject-box"), rejectReason: $<HTMLTextAreaElement>("#d-reject-reason"), rejectSend: $<HTMLButtonElement>("#d-reject-send"),
   subsN: $("#d-subs-n"), subsList: $("#d-subs-list"), subAdd: $<HTMLInputElement>("#d-sub-add"), parent: $("#d-parent"),
@@ -865,26 +898,44 @@ async function openDetail(id: number, execute = false) {
   showDetailEl(true);
   // The address names the todo's machine too, so a reload or another browser opens the same one.
   history.replaceState(null, "", todoQuery(id));
-  const running = r.runs.find((x) => x.status === "running");
+  const running = r.runs.find((x) => x.status === "running" && !x.talk);
   if (!running && aiRuns.delete(runKey(id))) renderList();
   if (running) followRun(`/api/runs/${running.id}/stream`, {});
   else if (execute) askRun();
   else d.title.focus();
 }
 function fillDetail(t: Todo) {
-  d.done.checked = t.status === "done"; d.title.value = t.title; d.due.value = t.due ? (t.due.length > 10 ? t.due : `${t.due}T09:00`) : "";
+  d.title.value = t.title; d.due.value = t.due ? (t.due.length > 10 ? t.due : `${t.due}T09:00`) : "";
   d.due.dataset.dayOnly = t.due && t.due.length === 10 ? "1" : "";
   d.priority.value = String(t.priority); d.project.value = t.project ?? ""; d.tags.value = t.tags.join(", "); d.notes.value = t.notes;
+  // A subtask moves with its parent, so only a top-level task offers the move, and only with somewhere to go.
+  $("#d-move").hidden = machines.length < 2 || t.parentId !== null;
+  showStage(t);
+  showNotes(t.notes ? "view" : "edit");
+}
+/** What the task's state decides in the detail: the mark and which buttons there are. */
+function showStage(t: Todo) {
+  d.done.checked = t.status === "done";
   d.doing.textContent = t.status === "doing" ? L("返回待办", "Back to open") : L("开始做", "Start");
   d.defer.textContent = t.status === "deferred" ? L("恢复待办", "Restore") : L("暂不处理", "Defer");
   d.defer.hidden = t.status === "done" || t.status === "dropped" || t.status === "review";
-  // A subtask moves with its parent, so only a top-level task offers the move, and only with somewhere to go.
-  $("#d-move").hidden = machines.length < 2 || t.parentId !== null;
   d.doing.hidden = t.status === "deferred" || t.status === "review";
   d.review.hidden = t.status !== "open" && t.status !== "doing";
   d.accept.hidden = d.reject.hidden = t.status !== "review";
   d.rejectBox.hidden = true;
-  showNotes(t.notes ? "view" : "edit");
+}
+/**
+ * A conversation moved on while the detail is open: its card, the history and the task's state follow, what the
+ * person is typing stays.
+ */
+async function refreshRuns() {
+  const id = cur?.id;
+  if (!id || liveAbort) return;
+  const r = await api<Detail>(`/api/todos/${id}`).catch(() => null);
+  if (!r || cur?.id !== id || liveAbort) return;
+  if (r.todo.status !== cur.status) { cur.status = r.todo.status; cur.doneAt = r.todo.doneAt; showStage(cur); }
+  renderRuns(r.runs);
+  renderEvents(r.events);
 }
 /** Notes are Markdown: rendered until clicked, a textarea while editing, rendered again on blur. */
 function showNotes(mode: "view" | "edit") {
@@ -902,7 +953,7 @@ function closeDetail() {
   if (plan.full.open) plan.full.close();
   if (ask.dialog.open) ask.dialog.close();
   if (move.dialog.open) move.dialog.close();
-  cur = null; showDetailEl(false);
+  cur = null; curTalk = null; showDetailEl(false);
   syncUrl();
   void load();
 }
@@ -1252,7 +1303,7 @@ $("#d-delete").onclick = async () => {
   try { await api(`/api/todos/${id}`, { method: "DELETE" }); }
   catch (e) { toast((e as Error).message); return; }
   showStatus(id, "deleted");
-  cur = null; showDetailEl(false); toast(L("已删除", "Deleted"));
+  cur = null; curTalk = null; showDetailEl(false); toast(L("已删除", "Deleted"));
   void load().catch((e) => toast((e as Error).message));
 };
 
@@ -1460,22 +1511,41 @@ d.recordMore.onclick = async () => {
   finally { d.recordMore.disabled = false; }
 };
 
+/** The conversation of the todo shown, null without one to open. */
+let curTalk: RunTalk | null = null;
 function renderRuns(runs: Run[]) {
   d.runs.innerHTML = runs.map(runHtml).join("");
+  // The newest conversation is what the button goes back to; another one is a button of its own.
+  const newest = runs.find((r) => r.talk);
+  curTalk = newest ? talkOf(newest) : null;
+  $("span", d.execute).textContent = curTalk ? L("打开对话", "Open the conversation") : L("AI 执行", "Run with AI");
+  d.execute.title = curTalk ? L("回到这条任务的对话，接着说", "Go back to this task's conversation and go on") : L("交给 AI 智能体执行：先选仅调研还是写代码，以及权限", "Hand it to an AI agent: choose research or code, and what it may do");
+  d.again.hidden = !curTalk;
+  $("#d-talk").innerHTML = curTalk ? talkBadge(curTalk) : "";
+  const m = at();
+  d.runs.querySelectorAll<HTMLElement>("[data-op=talk]").forEach((b) => { b.onclick = () => { const t = runs.find((r) => String(r.id) === b.dataset.run)?.talk; if (t) showTalk(t, m); }; });
   d.runs.querySelectorAll<HTMLElement>("[data-op=done]").forEach((b) => { b.onclick = () => { d.done.checked = true; d.done.onchange!(new Event("change")); }; });
 }
+/** Why a conversation has no answer, in the page's language; anything else as it was told. */
+const runError = (e: string): string => ({
+  "the person said no": L("你没有允许", "You said no"),
+  "the conversation is gone": L("Space 里已经没有它了", "Space no longer has it"),
+  "ai-space no longer has this conversation": L("Space 里已经没有它了", "Space no longer has it"),
+  "it ended without an answer": L("还没回答就结束了", "It ended without an answer"),
+  "the conversation's turn failed": L("原因见对话", "See the conversation for why"),
+} as Record<string, string>)[e] ?? e;
 function runHtml(r: Run): string {
   // Running is ink (the kit's AI mark), finished green, failed red: each with its word.
-  const st = r.status === "running" ? `<span class="sp-badge ai live">${L("执行中", "Running")}</span>` : r.status === "ok" ? `<span class="sp-badge ok">${L("完成", "Finished")}</span>` : `<span class="sp-badge bad">${L("失败", "Failed")}</span>`;
-  return `<div class="run${r.status === "running" ? " live" : ""}" data-run="${r.id}">
-    <div class="run-head">${st}<span>${esc(fmtAgo(r.startedAt))}</span>${r.model ? `<span>${esc(r.model)}</span>` : ""}${r.costUsd != null ? `<span>$${r.costUsd.toFixed(3)}</span>` : ""}${r.error ? `<span class="err-text">${esc(r.error)}</span>` : ""}${r.status === "ok" ? `<button type="button" class="sp-btn sm" data-op="done">${cur?.status === "review" ? L("验收通过", "Accept") : L("标记完成", "Mark done")}</button>` : ""}</div>
+  const st = r.talk && !(r.talk.error && r.status === "ok") ? talkBadge(r.talk) : r.status === "running" ? `<span class="sp-badge ai live">${L("执行中", "Running")}</span>` : r.status === "ok" ? `<span class="sp-badge ok">${L("完成", "Finished")}</span>` : `<span class="sp-badge bad">${L("失败", "Failed")}</span>`;
+  return `<div class="run${r.status === "running" ? " live" : ""}${r.talk ? " talk" : ""}" data-run="${r.id}">
+    <div class="run-head">${st}<span>${esc(fmtAgo(r.startedAt))}</span>${r.model ? `<span>${esc(r.model)}</span>` : ""}${r.costUsd != null ? `<span>$${r.costUsd.toFixed(3)}</span>` : ""}${r.error ? `<span class="${r.talk?.error ? "" : "err-text"}">${esc(runError(r.error))}</span>` : ""}${r.talk && !r.talk.error ? `<button type="button" class="sp-btn sm" data-op="talk" data-run="${r.id}">${L("打开对话", "Open")}</button>` : ""}${r.status === "ok" ? `<button type="button" class="sp-btn sm" data-op="done">${cur?.status === "review" ? L("验收通过", "Accept") : L("标记完成", "Mark done")}</button>` : ""}</div>
     <div class="md">${renderMd(r.output)}</div>
   </div>`;
 }
 function renderEvents(events: TodoEvent[]) {
   const label: Record<string, string> = EN
-    ? { review: "Submitted for review", "review-rejected": "Sent back", "plan-edited": "Plan edited", "record-edited": "Record edited", "record-added": "Record added", created: "Created", edited: "Edited", done: "Done", open: "Reopened", doing: "Started", deferred: "Deferred", dropped: "Dropped", deleted: "Deleted", "subtask-added": "Subtask added", "run-started": "AI run started", "run-finished": "AI run finished", "run-failed": "AI run failed" }
-    : { review: "提交验收", "review-rejected": "验收不通过", "plan-edited": "修改方案", "record-edited": "编辑操作记录", "record-added": "追加操作记录", created: "创建", edited: "修改", done: "完成", open: "重新打开", doing: "开始", deferred: "暂不处理", dropped: "放弃", deleted: "删除", "subtask-added": "添加子任务", "run-started": "AI 开始执行", "run-finished": "AI 执行完成", "run-failed": "AI 执行失败" };
+    ? { review: "Submitted for review", "review-rejected": "Sent back", "plan-edited": "Plan edited", "record-edited": "Record edited", "record-added": "Record added", created: "Created", edited: "Edited", done: "Done", open: "Reopened", doing: "Started", deferred: "Deferred", dropped: "Dropped", deleted: "Deleted", "subtask-added": "Subtask added", "run-started": "AI run started", "run-finished": "AI run finished", "run-failed": "AI run failed", "run-resumed": "AI conversation went on" }
+    : { review: "提交验收", "review-rejected": "验收不通过", "plan-edited": "修改方案", "record-edited": "编辑操作记录", "record-added": "追加操作记录", created: "创建", edited: "修改", done: "完成", open: "重新打开", doing: "开始", deferred: "暂不处理", dropped: "放弃", deleted: "删除", "subtask-added": "添加子任务", "run-started": "AI 开始执行", "run-finished": "AI 执行完成", "run-failed": "AI 执行失败", "run-resumed": "AI 对话继续" };
   d.events.innerHTML = events.map((e) => {
     const src = e.data.source ? ` · ${esc(String(e.data.source))}` : "";
     const changed = e.data.changed && typeof e.data.changed === "object" ? Object.keys(e.data.changed as object).join(", ") : "";
@@ -1490,11 +1560,32 @@ function renderEvents(events: TodoEvent[]) {
 
 type RunKind = "research" | "code";
 type RunPermission = "default" | "acceptEdits" | "bypassPermissions";
-/** Start an execution of the kind and with the permission picked in the dialog, and draw it as it streams. */
+/**
+ * Start what the dialog asks for: a conversation in the task's machine's ai-space, shown beside the app, or where that
+ * cannot be (an older ai-space or ai-todo there, a task too long for a first message) a run drawn here as it streams.
+ */
 async function runExecute(kind: RunKind, permission: RunPermission, model: string) {
   if (!cur) return;
+  const id = cur.id, m = at(), again = askAgain;
   clearTimeout(saveTimer); await flushSave(); await flushPlan();
-  followRun(`/api/todos/${cur.id}/execute`, { method: "POST", body: JSON.stringify({ extra: d.extra.value, kind, permission, ...(model ? { model } : {}), timezone: TZ, lang: EN ? "en" : "zh" }) });
+  const body = { extra: d.extra.value, kind, permission, ...(model ? { model } : {}), timezone: TZ, lang: EN ? "en" : "zh" };
+  if (await askTalks) {
+    if (cur?.id !== id) return;
+    d.execute.disabled = d.again.disabled = true;
+    try {
+      const r = await api<{ run: Run | null; reason?: string }>(`/api/todos/${id}/talk`, { method: "POST", body: JSON.stringify({ ...body, again }) }, m);
+      if (r.run?.talk) {
+        if (cur?.id === id) d.extra.value = "";
+        showTalk(r.run.talk, m);
+        await Promise.all([refreshRuns(), load()]);
+        return;
+      }
+      if (r.run) { if (cur?.id === id) followRun(`/api/runs/${r.run.id}/stream`, {}); return; }
+      if (r.reason === "too-long") toast(L("任务内容太长，放不进一个对话，改在后台执行", "The task is too long for a conversation; it runs in the background"));
+    } catch (e) { toast(L(`没有开始：${(e as Error).message}`, `Not started: ${(e as Error).message}`)); return; }
+    finally { if (!liveAbort) d.execute.disabled = false; d.again.disabled = false; }
+  }
+  if (cur?.id === id) followRun(`/api/todos/${id}/execute`, { method: "POST", body: JSON.stringify(body) });
 }
 
 // ---- moving the task shown to another machine's list (POST /api/transfer on this machine, which copies it there and removes it here)
@@ -1621,21 +1712,31 @@ const TIERS: Record<string, [string, string]> = { basic: ["基础", "Basic"], ju
  * The models the task's machine can run it on (the run works there), with that machine's default first. The pick is
  * remembered per machine: each has its own runtimes. A machine on a version without the list keeps its default.
  */
-async function loadRunModels() {
+async function loadRunModels(): Promise<boolean> {
   const m = at();
   ask.modelField.hidden = true;
   ask.model.innerHTML = "";
   try {
-    const r = await api<{ default: string; options: { value: string; runtime: string; tier: string; model: string }[] }>("/api/execute/models", {}, m);
-    if (m !== at() || !ask.dialog.open || !r.options.length) return;
+    const r = await api<{ default: string; options: { value: string; runtime: string; tier: string; model: string }[]; talks?: boolean }>("/api/execute/models", {}, m);
+    const talks = r.talks === true;
+    if (m !== at() || !ask.dialog.open) return talks;
+    askTalk = talks;
+    showAsk();
+    if (!r.options.length) return talks;
     const opt = (value: string, label: string) => `<option value="${esc(value)}">${esc(label)}</option>`;
     ask.model.innerHTML = opt("", L(`默认（${r.default}）`, `Default (${r.default})`))
       + r.options.map((o) => opt(o.value, `${o.runtime} · ${L(...(TIERS[o.tier] ?? [o.tier, o.tier]))} · ${o.model}`)).join("");
     const last = saved(`todo-run-model-${m}`) ?? "";
     ask.model.value = r.options.some((o) => o.value === last) ? last : "";
     ask.modelField.hidden = false;
-  } catch { /* the machine cannot say: its default model runs */ }
+    return talks;
+  } catch { return false; /* the machine cannot say: its default model runs, the old way */ }
 }
+/** Whether the machine asked last can hold a run as a conversation; `askTalk` once it has said so. */
+let askTalks: Promise<boolean> = Promise.resolve(false);
+let askTalk = false;
+/** The dialog was opened by 新对话: a new one although there is one. */
+let askAgain = false;
 const RUN_KINDS: RunKind[] = ["research", "code"];
 const RUN_PERMISSIONS: RunPermission[] = ["default", "acceptEdits", "bypassPermissions"];
 /** What each kind starts with: research reads, code needs to write and run its checks. */
@@ -1651,19 +1752,26 @@ function showAsk() {
     ? L("只查资料、读代码，给出结论和建议，不改任何东西。", "Looks things up and reads the code, then reports findings and a recommendation. Changes nothing.")
     : L("按任务改代码、跑检查，报告改了什么。", "Changes the code the task names, runs its checks and reports what changed.");
   const p = ask.permission.value as RunPermission;
-  ask.permissionHint.textContent = p === "default"
+  $<HTMLOptionElement>("option[value=default]", ask.permission).textContent = askTalk ? L("先问我", "Ask first") : L("只读", "Read only");
+  // In a conversation the person is there to be asked, and the Space's own setting is the most there is.
+  ask.permissionHint.textContent = askTalk
+    ? p === "default" ? L("可以读；要改动时先在对话里问你。", "Reads on its own; asks you in the conversation before it changes anything.")
+      : p === "acceptEdits" ? L("可以改文件；执行其他命令先在对话里问你。", "Edits files on its own; asks you in the conversation before other commands.")
+        : L("不经询问即可改文件、执行命令，但不超过你在 Space 里给的权限。", "Edits files and runs commands without asking, never beyond what you allow in Space.")
+    : p === "default"
     ? L("只能读，不能改文件或执行会改动的命令。", "Reads only: no file edits, no commands that change anything.")
     : p === "acceptEdits"
       ? L("可以改工作区里的文件；其他命令仍受限。", "May edit files in the workspace; other commands stay restricted.")
       : L("不经询问即可改文件、执行任意命令（以这台机器的服务用户身份）。", "Edits files and runs any command without asking, as this machine's service user.");
 }
 /** Open the dialog for the todo shown; nothing starts until 开始执行. */
-function askRun() {
+function askRun(again = false) {
   if (!cur || d.execute.disabled) return;
+  askAgain = again;
   ask.permission.value = permissionFor(askKind);
   showAsk();
   ask.dialog.showModal();
-  void loadRunModels();
+  askTalks = loadRunModels();
 }
 ask.kind.addEventListener("click", (e) => {
   const k = (e.target as HTMLElement).closest<HTMLElement>("[data-kind]")?.dataset.kind as RunKind | undefined;
@@ -1767,7 +1875,8 @@ async function* sse(body: ReadableStream<Uint8Array>): AsyncIterable<{ event: st
     }
   }
 }
-d.execute.onclick = () => askRun();
+d.execute.onclick = () => (curTalk ? showTalk(curTalk, at()) : askRun());
+d.again.onclick = () => askRun(true);
 
 // ---- the AI panel
 /**
@@ -1908,7 +2017,8 @@ document.addEventListener("selectionchange", () => {
 /**
  * Changes made elsewhere show without a reload: the planner's CLI calls, the sweep, another tab, another app. The page
  * polls each shown machine's change mark (`GET /api/changes`) and reads the list again when one moved. Every 3 s for
- * ten minutes after the person used the AI column, else every 30 s; not while the tab is hidden. ai-space's assistant
+ * ten minutes after the person used the AI column and while a conversation about a todo goes on, else every 30 s; not
+ * while the tab is hidden. ai-space's assistant
  * says nothing to the page when a turn ends, so polling is the page's only way to know.
  */
 const POLL_FAST_MS = 3_000;
@@ -1920,10 +2030,13 @@ const marks = new Map<string, string>();
 const noMark = new Set<string>();
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let polling = false;
+/** A conversation on the page is going on: its state changes in ai-space, not here. */
+const talkGoing = () => going(curTalk) || [...todos, ...active].some((t) => going(talkOf(t)));
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (document.hidden) return;
-  pollTimer = setTimeout(() => void pollChanges(), Date.now() < aiActiveUntil ? POLL_FAST_MS : POLL_SLOW_MS);
+  pollTimer = undefined;
+  if (document.hidden || !(assistantOn || talkGoing())) return;
+  pollTimer = setTimeout(() => { pollTimer = undefined; void pollChanges(); }, Date.now() < aiActiveUntil || talkGoing() ? POLL_FAST_MS : POLL_SLOW_MS);
 }
 async function pollChanges() {
   if (polling) return;
@@ -1936,10 +2049,11 @@ async function pollChanges() {
         const { mark } = await api<{ mark: string }>("/api/changes", {}, m);
         const before = marks.get(m);
         marks.set(m, mark);
-        if (before !== undefined && before !== mark) moved = true;
+        // The first mark says nothing of what changed since the list was read; with a conversation going, look once more.
+        if (before === undefined ? talkGoing() : before !== mark) moved = true;
       } catch (e) { if (/HTTP 404|not found/i.test((e as Error).message)) noMark.add(m); }
     }));
-    if (moved) await load();
+    if (moved) await Promise.all([load(), refreshRuns()]);
   } finally { polling = false; schedulePoll(); }
 }
 const aiUsed = () => {
@@ -1952,8 +2066,8 @@ for (const type of ["pointerdown", "keydown", "focusin"]) $("#rail").addEventLis
 let aiMachineTimer: ReturnType<typeof setTimeout> | undefined;
 $("#rail").addEventListener("pointerup", () => { clearTimeout(aiMachineTimer); aiMachineTimer = setTimeout(() => void readAiMachine(0), 1000); });
 document.addEventListener("visibilitychange", () => {
-  if (!assistantOn) return;
-  if (document.hidden) { clearTimeout(pollTimer); return; }
+  if (document.hidden) { clearTimeout(pollTimer); pollTimer = undefined; return; }
+  if (!assistantOn) { if (talkGoing()) void pollChanges(); return; }
   void readAiMachine(0);
   void pollChanges();
 });
@@ -2029,7 +2143,7 @@ $("#machines").addEventListener("click", (e) => {
   detailVia = "";
   try { if (via) localStorage.setItem("todo-machine", via); else localStorage.removeItem("todo-machine"); } catch { /* private mode */ }
   liveAbort?.abort();
-  cur = null; showDetailEl(false);
+  cur = null; curTalk = null; showDetailEl(false);
   filterTag = null; filterProject = null; query = ""; ($("#search") as HTMLInputElement).value = "";
   syncUrl();
   renderMachines();
