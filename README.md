@@ -1,18 +1,18 @@
 # Todo · AI 待办
 
-A todo list with an AI entry. Write what you have to do in one breath and the AI turns it into tasks with dates, priorities and tags; hand a task to the AI and it does what a model with the web can honestly do (research, draft, plan) and lists what is left for you; the assistant in the AI column changes the list on request and plans the day.
+A todo list with an AI entry. Write what you have to do in one breath and the AI turns it into tasks with dates, priorities and tags; hand a task to the AI and it does what a model with the web can honestly do (research, draft, plan) and lists what is left for you; in a conversation beside the app it changes the list on request and plans the day.
 
-> **Works best with [ai-space](https://github.com/ericz-lab/ai-space) · 配合 ai-space 使用效果更佳.** Todo is an ai-space app: every AI feature (the assistant, parsing, **执行**) runs through the space, which also gives it the panel card, notifications, image storage, nightly backups and the lists of your other machines. On its own (`bun src/index.ts`) the list, the CLI and the API work; the AI column says the assistant did not load and the other AI features answer 502.
+> **Works best with [ai-space](https://github.com/ericz-lab/ai-space) · 配合 ai-space 使用效果更佳.** Todo is an ai-space app: every AI feature (the conversation, parsing, **执行**) runs through the space, which also gives it the panel card, notifications, image storage, nightly backups and the lists of your other machines. On its own (`bun src/index.ts`) the list, the CLI and the API work; there is no conversation and the other AI features answer 502.
 
 ## Use
 
-The AI column (AI 助手) is ai-space's assistant with the app's `planner` agent (ai-space `docs/assistant.md`). The agent changes the list itself through the CLI, and the list shows its changes within seconds, no reload. Three uses:
+**新建对话 / New conversation** in ai-space's bar over the app opens a conversation with the app's `planner` agent beside it. The agent changes the list itself through the CLI, and the page shows its changes when it finished an answer, no reload. Three uses:
 
 - **Add**: write what you have to do in one breath ("明天下午三点前发周报，周五订机票 #出差"). The planner adds the tasks with the dates resolved. They show under its reply as a card with Undo.
 - **Change**: "把明天的都推到周五", "3 完成了", "把年终总结拆成三步". The planner edits the list and says what it changed; a split becomes subtasks of the task. It asks first when the request is unclear or touches many tasks.
-- **Ask**: "今天先做什么", "这周压着什么". Presets under the box: 记成任务, 改清单, 排今天.
+- **Ask**: "今天先做什么", "这周压着什么", "排一下今天".
 
-The first message of a conversation tells the planner what is on screen: the view and its filters, the tasks shown (id and title, at most 20) and the task open in the detail. No notes, plans or records go with it; the planner reads those through the CLI. Text you select in the list or the detail is offered as a chip you can attach. The assistant runs on the machine picked in its own menu (machine · runtime · tier), and its CLI changes that machine's list. When there is more than one machine, the line under the column's title names it, in amber when it is not the list shown.
+A new conversation tells the planner what is on screen: the view and its filters, the tasks shown (id and title, at most 20) and, first, the task open in the detail. No notes, plans or records go with it; the planner reads those through the CLI. It changes the list of the machine it runs on: this one, unless you pick another in ai-space. A task shown from another machine's list goes with that machine's name, so the planner does not take its number for one of its own.
 
 On a task, `✦ 执行` (or the button in its detail) starts a conversation about it in ai-space and opens it beside the app: you see the work, answer its questions and go on with it there. The first time, ai-space asks whether Todo may. The task shows how it stands (AI 执行中, 等你回应, AI 已完成, AI 没做完), the button becomes **打开对话**, and **新对话** begins another. When the answer is there the task moves to **验收**. The settings are the ones below, except that 先问我 asks you before a change instead of being read only, and no permission goes beyond what you allow in ai-space.
 
@@ -22,7 +22,7 @@ The task goes to a full-mode agent run through ai-space's model service (`mode: 
 
 Views: 今天 (doing, overdue, due today), 即将, 全部, 验收, 暂不处理, 已完成 (50 at a time, newest finished first, **加载更多** for the rest; search runs on the server); filter by project or tag on the left. Click a task for its detail: fields autosave; subtasks, operation records, runs and history are under it.
 
-Subtasks: a task can have steps, one level deep. They sit indented under their task in the list, which shows `☑ done/total`; each is a full todo (due, execute, history). Add them in the detail (they keep the task's project and tags), from the assistant ("拆成三步"), or with `--parent`. Finishing a task finishes its open steps; deleting it deletes them.
+Subtasks: a task can have steps, one level deep. They sit indented under their task in the list, which shows `☑ done/total`; each is a full todo (due, execute, history). Add them in the detail (they keep the task's project and tags), in a conversation ("拆成三步"), or with `--parent`. Finishing a task finishes its open steps; deleting it deletes them.
 
 The `todo` skill ships with the app: ai-space links it into the workspace, so any agent session there ("记一下明天要交报告", "今天要做什么") reaches the same list through the CLI.
 
@@ -93,7 +93,7 @@ space app install ai-todo            # the signed package
 space app install ai-todo --source   # cloned to <workspace>/app-src/ai-todo and built on your machine
 ```
 
-The list, its records, plans and pictures work without the internet. Parsing, the assistant and executions need a model configured in the Space (an execution needs a signed-in Claude Code or Codex runtime there); set `TODO_EXECUTE_MODEL` and other settings in `<workspace>/data/ai-todo/.env`.
+The list, its records, plans and pictures work without the internet. Parsing, conversations and executions need a model configured in the Space (an execution needs a signed-in Claude Code or Codex runtime there); set `TODO_EXECUTE_MODEL` and other settings in `<workspace>/data/ai-todo/.env`.
 
 ## Run locally
 
@@ -104,7 +104,7 @@ PORT=8970 bun src/index.ts
 curl -s http://127.0.0.1:8970/healthz
 ```
 
-Without `SPACE_API_URL` and `SPACE_APP_TOKEN` the list works and parsing and execution answer 502. The assistant needs ai-space's router in front of the page (`/_space/assistant*` on the app's hostname); on the app's own port the AI column says it did not load. Inside an ai-space workspace both come from `<workspace>/data/ai-todo/space.env`, with `DATABASE_URL`.
+Without `SPACE_API_URL` and `SPACE_APP_TOKEN` the list works and parsing and execution answer 502. The conversation beside the app needs the page to be open in ai-space. Inside an ai-space workspace both come from `<workspace>/data/ai-todo/space.env`, with `DATABASE_URL`.
 
 CLI over the running service (also what the `planner` agent uses):
 
@@ -128,8 +128,8 @@ Install it on every machine that should keep its own list. Where it is an instal
 machines find each other through the connections between their spaces: on each machine turn on
 same-app access for the connection (`space connection same-app <connection id> on`). A git deployment is
 found through its peer's catalogue as before. On a space that sees other machines running it (the hub)
-the sidebar gains a 机器 section: pick a machine to see and change its list, and run its tasks. The
-assistant keeps its own machine (its menu); pick the same machine there to have it change that list. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
+the sidebar gains a 机器 section: pick a machine to see and change its list, and run its tasks. A
+conversation changes the list of the machine it runs on; pick the machine in ai-space to change another one's by talking. A task's detail there has 转移到… (Move to…): it moves the task, with its plan, subtasks, records and pictures, to another machine's list. A peer's page shows only its own list. A machine that is asleep or offline is marked 离线 and not asked; one that does not answer in time gets a row at the top of the list with 重试 (Retry), and the other machines' lists show without waiting for it. See [AGENTS.md](AGENTS.md#several-machines).
 
 ## Deploy
 
