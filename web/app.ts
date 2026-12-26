@@ -1,10 +1,11 @@
 /**
- * The page: sidebar (views, projects, tags), the AI panel, the grouped list (subtasks under
- * their parent) and the detail modal (fields, plan with its versions, subtasks, editable records, AI execution runs, history).
- * The AI panel is ai-space's assistant (`/_space/assistant.js`, ai-space docs/assistant.md) mounted inline: a chat with
- * the planner agent, which reads and changes the list itself through the CLI. The page tells it what is on screen
- * (`pageContext`, metadata only) and polls the list's change mark to show what the planner changed.
+ * The page: sidebar (views, projects, tags), the grouped list (subtasks under their parent) and the detail modal
+ * (fields, plan with its versions, subtasks, editable records, AI execution runs, history).
+ * It has no chat of its own: a conversation with the planner agent, which reads and changes the list through the CLI,
+ * opens beside the app from the Space's bar. The page tells it what is on screen (`pageContext`, metadata only) and
+ * reads its data again after an answer.
  */
+import { fitContext, type ContextItem, type PageContext } from "./context.ts";
 import { mergeAnswers, type Answer, type Point } from "./machines.ts";
 import { esc, renderMd } from "./md.ts";
 import { moveRow, scopeOf, type Counts } from "./tally.ts";
@@ -24,16 +25,9 @@ type PlanMeta = { version: number; source: string; createdAt: string };
 type PlanVersionRow = { version: number; source: string; createdAt: string; chars: number; excerpt: string };
 type RecordRevision = { revision: number; content: string; source: string; createdAt: string };
 type RecordPage = { records: OperationRecord[]; recordsNextBefore: number | null };
-/** ai-space's assistant (docs/assistant.md#the-widget), there once /_space/assistant.js ran; calls made early are queued. */
-type AssistantContext = { summary: string; items?: Record<string, string | number | boolean>[]; view?: { name?: string; filter?: string | Record<string, string | number | boolean>; count?: number }; more?: number };
-type SpaceAssistantApi = {
-  configure(setup: { context?: (args: { scope: string | null; signal: AbortSignal }) => AssistantContext | Promise<AssistantContext> }): void;
-  mount(el: Element): void;
-  setScope(scope: string | null): void;
-  refreshContext(): void;
-  offerSelection(text: string): void;
-};
-declare global { interface Window { SpaceAssistant?: SpaceAssistantApi; /** `/_space/talk.js` (ai-space docs/talks.md): absent on an older ai-space and on the app's own port. */ spaceTalk?: { open(id: string): void } } }
+/** `/_space/talk.js` (ai-space docs/talks.md): absent on an older ai-space and on the app's own port, and an older one has `open` only. */
+type SpaceTalkApi = { open(id: string): void; context?(c: PageContext | null): void; onAnswer?(fn: () => void): () => void };
+declare global { interface Window { spaceTalk?: SpaceTalkApi } }
 
 const $ = <T extends HTMLElement>(sel: string, root: ParentNode = document): T => root.querySelector(sel) as T;
 const el = (html: string): HTMLElement => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild as HTMLElement; };
@@ -235,7 +229,7 @@ function showTalk(talk: RunTalk, m: string) {
   else if (talk.url) window.open(talk.url, "_blank", "noopener");
   else toast(L("这个对话没有可以打开的地址，请到 Space 里看", "This conversation has no address to open; see it in Space"));
 }
-const els = { list: $("#list"), side: $("#side"), rail: $("#rail"), scrim: $("#scrim"), chat: $("#chat"), detail: $("#detail") };
+const els = { list: $("#list"), side: $("#side"), scrim: $("#scrim"), detail: $("#detail") };
 $("#tz").textContent = TZ;
 
 /** Only the newest load draws: a slow answer for a view already left is dropped. */
@@ -324,7 +318,12 @@ async function load() {
   markBusy();
   if (asking.length < ask.length) draw();
   await Promise.all(asking.map((m) => readInto(seq, m)));
-  if (seq === loadSeq) { void checkRuns(); if (!pollTimer && !polling) schedulePoll(); }
+  if (seq !== loadSeq) return;
+  void checkRuns();
+  // A machine's first mark is read with its list, so the next look has something to compare with.
+  if (asking.some((m) => !marks.has(m) && !noMark.has(m))) void pollChanges();
+  // Set again each time: a conversation that just began is asked after sooner.
+  else if (!polling) schedulePoll();
 }
 /** 重试 on a machine's row: ask it again (an offline one too: it may be back before ai-space has seen it). */
 function retryMachine(m: string) {
@@ -564,7 +563,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && els.detail.hidden && !(document.activeElement as HTMLElement | null)?.isContentEditable) {
     e.preventDefault();
     // Below 960 px the search is in the left column's drawer.
-    if (!matchMedia("(min-width: 960px)").matches) openDrawer("sp-open-nav");
+    if (!matchMedia("(min-width: 960px)").matches) openNav();
     searchBox.focus(); searchBox.select();
   }
 });
@@ -685,10 +684,10 @@ function renderList() {
       : seg === "ai" && adds ? L("这个页面没有正在进行的 AI 执行。在任务详情里点「AI 执行」开始一次。", "No AI run going from this page. Open a task and press “Run with AI” to start one.")
       : view === "review" ? L("没有等待验收的任务。AI 或你做完一项后提交验收，会出现在这里。", "Nothing awaits review. When the AI or you finish a task and submit it, it shows here.")
       : view === "deferred" ? L("没有暂不处理的任务。可在任务详情中暂缓，之后在这里恢复。", "Nothing deferred. Defer a task from its detail and bring it back from here.")
-      : view === "today" ? L("今天没有安排。看看「即将」，或在右边写下要做的事。", "Nothing planned today. Look at Upcoming, or write what to do on the right.")
+      : view === "today" ? L("今天没有安排。看看「即将」，或在下面写下要做的事。", "Nothing planned today. Look at Upcoming, or write what to do below.")
       : view === "upcoming" ? L("接下来几天没有安排。", "Nothing planned for the next days.")
       : view === "done" ? L("还没有完成的任务。", "Nothing finished yet.")
-      : L("清单是空的。在右边写点什么，让 AI 拆成任务。", "The list is empty. Write something on the right and the AI turns it into tasks.");
+      : L("清单是空的。在下面写下第一件要做的事。", "The list is empty. Write the first thing to do below.");
     els.list.innerHTML = `${banners}<div class="sp-state"><span class="ico" aria-hidden="true">${svg(query ? "search" : "check")}</span><b>${query ? L("没有结果", "No results") : view === "done" || view === "review" ? L("空", "Empty") : L("轻松", "All clear")}</b><p>${hint}</p></div>${addRow}`;
     bindList(typed, focused);
     return;
@@ -904,10 +903,22 @@ async function openDetail(id: number, execute = false) {
   else if (execute) askRun();
   else d.title.focus();
 }
+/** What each field of the detail shows of a todo. */
+const FIELD = {
+  title: (t: Todo) => t.title,
+  due: (t: Todo) => (t.due ? (t.due.length > 10 ? t.due : `${t.due}T09:00`) : ""),
+  priority: (t: Todo) => String(t.priority),
+  project: (t: Todo) => t.project ?? "",
+  tags: (t: Todo) => t.tags.join(", "),
+  notes: (t: Todo) => t.notes,
+};
+const FIELDS = Object.keys(FIELD) as (keyof typeof FIELD)[];
+const setField = (k: keyof typeof FIELD, t: Todo) => {
+  d[k].value = FIELD[k](t);
+  if (k === "due") d.due.dataset.dayOnly = t.due && t.due.length === 10 ? "1" : "";
+};
 function fillDetail(t: Todo) {
-  d.title.value = t.title; d.due.value = t.due ? (t.due.length > 10 ? t.due : `${t.due}T09:00`) : "";
-  d.due.dataset.dayOnly = t.due && t.due.length === 10 ? "1" : "";
-  d.priority.value = String(t.priority); d.project.value = t.project ?? ""; d.tags.value = t.tags.join(", "); d.notes.value = t.notes;
+  for (const k of FIELDS) setField(k, t);
   // A subtask moves with its parent, so only a top-level task offers the move, and only with somewhere to go.
   $("#d-move").hidden = machines.length < 2 || t.parentId !== null;
   showStage(t);
@@ -925,17 +936,29 @@ function showStage(t: Todo) {
   d.rejectBox.hidden = true;
 }
 /**
- * A conversation moved on while the detail is open: its card, the history and the task's state follow, what the
- * person is typing stays.
+ * The open task changed elsewhere (a conversation moved on, the planner edited it): everything in the detail follows,
+ * except what the person is typing. A field they changed and that is not saved yet keeps their text; so do a plan and a
+ * record being edited, whose saves name the version they are based on.
  */
-async function refreshRuns() {
+async function refreshDetail() {
   const id = cur?.id;
   if (!id || liveAbort) return;
   const r = await api<Detail>(`/api/todos/${id}`).catch(() => null);
   if (!r || cur?.id !== id || liveAbort) return;
-  if (r.todo.status !== cur.status) { cur.status = r.todo.status; cur.doneAt = r.todo.doneAt; showStage(cur); }
+  const before = cur, notesOpen = d.notesView.hidden && document.activeElement === d.notes;
+  cur = r.todo;
+  for (const k of FIELDS) {
+    if (k in pending || d[k].value !== FIELD[k](before) || FIELD[k](before) === FIELD[k](r.todo)) continue;
+    setField(k, r.todo);
+    if (k === "notes") showNotes(notesOpen || !r.todo.notes ? "edit" : "view");
+  }
+  if (r.todo.status !== before.status) showStage(r.todo);
+  followPlan(r.todo, r.planMeta);
+  renderSubs(r.parent, r.subtasks);
+  if (!d.records.querySelector(".record-edit") && r.records.some((x) => shownRecords.get(x.id)?.revision !== x.revision)) renderRecords(r);
   renderRuns(r.runs);
   renderEvents(r.events);
+  contextMoved();
 }
 /** Notes are Markdown: rendered until clicked, a textarea while editing, rendered again on blur. */
 function showNotes(mode: "view" | "edit") {
@@ -993,6 +1016,15 @@ function fillPlan(t: Todo, meta: PlanMeta | null) {
   planMetaText(meta);
   if (plan.full.open) plan.full.close();
   showPlan("view");
+}
+/** A plan replaced elsewhere is shown at once, unless this one is being edited (its save then gets the conflict bar). */
+function followPlan(t: Todo, meta: PlanMeta | null) {
+  if (t.planVersion === plan.version || plan.mode === "edit" || plan.dirty || plan.saving || plan.conflict) return;
+  plan.version = t.planVersion; plan.text.value = t.plan; plan.versionsBtn.hidden = !t.planVersion;
+  planMetaText(meta);
+  showPlan("view");
+  if (plan.full.open) plan.fullBody.innerHTML = renderMd(t.plan);
+  if (!plan.drawer.hidden) void loadPlanVersions();
 }
 /**
  * The plan is read-only by default: rendered Markdown cut to two lines, 更多 (only when it is longer) opens the
@@ -1164,7 +1196,7 @@ async function flushSave() {
   const body = pending; pending = {};
   try {
     const r = await api<{ todo: Todo }>(`/api/todos/${cur.id}`, { method: "PATCH", body: JSON.stringify(body) });
-    if (cur && cur.id === r.todo.id) cur = r.todo;
+    if (cur && cur.id === r.todo.id) { cur = r.todo; contextMoved(); }
     // The due day moves it between 今天 and 即将, a project or tag between their counts.
     if ("due" in body || "project" in body || "tags" in body) void load().catch(() => {});
   } catch (e) { toast(L(`保存失败：${(e as Error).message}`, `Not saved: ${(e as Error).message}`)); }
@@ -1577,7 +1609,7 @@ async function runExecute(kind: RunKind, permission: RunPermission, model: strin
       if (r.run?.talk) {
         if (cur?.id === id) d.extra.value = "";
         showTalk(r.run.talk, m);
-        await Promise.all([refreshRuns(), load()]);
+        await Promise.all([refreshDetail(), load()]);
         return;
       }
       if (r.run) { if (cur?.id === id) followRun(`/api/runs/${r.run.id}/stream`, {}); return; }
@@ -1878,170 +1910,66 @@ async function* sse(body: ReadableStream<Uint8Array>): AsyncIterable<{ event: st
 d.execute.onclick = () => (curTalk ? showTalk(curTalk, at()) : askRun());
 d.again.onclick = () => askRun(true);
 
-// ---- the AI panel
+// ---- the conversation beside the app (ai-space docs/talks.md): what is on screen for it, and what it changed
 /**
- * ai-space's assistant, mounted in the AI column (`placement: inline` in space.yaml): a conversation with the
- * planner agent, which reads and changes the list itself through the CLI (agents/planner.md). The Space serves it on
- * this origin; on the app's own port, without ai-space, with no sign-in or with the assistant off, the column shows
- * a hint instead and the list works as usual.
+ * What a new conversation is told of the page: metadata only. `summary` is the one short line the person sees above
+ * the message box; the items are the tasks shown (id and title), the open one first. Never notes, plans or records,
+ * which the planner reads with the CLI. The CLI changes the list of the machine it runs on, so a task of another
+ * machine names it: its id means nothing here.
  */
-type AssistantConfig = { ok?: boolean; enabled?: boolean; reason?: string };
-let assistantOn = false;
-const aiHint = (text: string) => { els.chat.innerHTML = `<div class="sp-hint ai-off">${esc(text)}</div>`; };
-async function startAssistant() {
-  // Created at runtime like feedback.js and usage.js, so Bun's HTML bundler leaves it alone, and with onload/onerror so
-  // the column can say when it did not come.
-  const script = new Promise<boolean>((resolve) => {
-    const s = document.createElement("script");
-    s.src = "/_space/assistant.js";
-    s.onload = () => resolve(!!window.SpaceAssistant);
-    s.onerror = () => resolve(false);
-    document.head.appendChild(s);
-  });
-  // The loader asks the same question; the page asks it too, because SpaceAssistant does not say whether it is on.
-  const config = fetch("/_space/assistant/config", { credentials: "same-origin", headers: { accept: "application/json" } })
-    .then((r) => (r.ok ? (r.json() as Promise<AssistantConfig>) : null), () => null).catch(() => null);
-  const [loaded, c] = await Promise.all([script, config]);
-  if (!loaded || !c?.ok) { aiHint(L("AI 助手没有加载（ai-space 不可达）。清单本身照常可用。", "The AI assistant did not load (ai-space is not reachable). The list works as usual.")); return; }
-  if (!c.enabled) {
-    aiHint(c.reason === "sign-in"
-      ? L("AI 助手要先登录才能用。清单本身照常可用。", "Sign in to use the AI assistant. The list works as usual.")
-      : L("这台机器的 ai-space 没有为待办开启 AI 助手。清单本身照常可用。", "This machine's ai-space has no AI assistant for the todo list. The list works as usual."));
-    return;
-  }
-  assistantOn = true;
-  const sa = window.SpaceAssistant!;
-  sa.configure({ context: pageContext });
-  sa.setScope(scopeName());
-  els.chat.replaceChildren();
-  sa.mount(els.chat);
-  void readAiMachine(0);
-  schedulePoll();
-}
-/** The draft and "Current page" follow the list shown: one scope per machine, one for every machine. */
-const scopeName = () => (allMode() ? "machines" : via ? `machine:${via}` : "machine");
-
-/**
- * The machine the assistant runs on (its own menu, kept by the Space per app agent; `""` is this one): read from
- * `/_space/assistant/options`, whose `effective` is what a new conversation runs on. Its CLI acts on that machine's
- * list. The page learns of a pick only by asking again: when it boots, when the list shown moves, when the tab comes
- * back, after a click in the AI column (the menu is there) and before the first turn's context.
- */
-let aiMachine: string | null = null;
-let aiMachineAt = 0;
-let aiMachineAsk: Promise<string | null> | null = null;
-function readAiMachine(maxAge = 5000, signal?: AbortSignal): Promise<string | null> {
-  if (!assistantOn) return Promise.resolve(null);
-  if (aiMachine !== null && Date.now() - aiMachineAt < maxAge) return Promise.resolve(aiMachine);
-  aiMachineAsk ??= fetch("/_space/assistant/options", { credentials: "same-origin", headers: { accept: "application/json" }, ...(signal ? { signal } : {}) })
-    .then((r) => (r.ok ? (r.json() as Promise<{ effective?: { machine?: string } }>) : null))
-    .then((o) => {
-      const m = typeof o?.effective?.machine === "string" ? o.effective.machine : null;
-      if (m !== null) { aiMachine = m; aiMachineAt = Date.now(); renderAiMachine(); }
-      return aiMachine;
-    }, () => aiMachine)
-    .finally(() => { aiMachineAsk = null; });
-  return aiMachineAsk;
-}
-/** Under the column's title: whose list the assistant changes, and that it is not the one shown when it is not. */
-function renderAiMachine() {
-  const line = $("#ai-on");
-  const m = aiMachine;
-  if (!assistantOn || m === null || (machines.length < 2 && !m)) { line.hidden = true; return; }
-  const name = nameOf(m) || L("本机", "this machine");
-  const other = allMode() ? m !== "" || machines.length > 1 : m !== via;
-  line.hidden = false;
-  line.classList.toggle("warn", other && !allMode());
-  line.textContent = allMode()
-    ? L(`助手改的是 ${name} 的清单（左侧是全部机器）`, `The assistant changes ${name}'s list (all machines shown)`)
-    : other
-      ? L(`助手改的是 ${name} 的清单，不是左侧的 ${nameOf(via)}`, `The assistant changes ${name}'s list, not ${nameOf(via)}'s shown here`)
-      : L(`助手改的是 ${name} 的清单`, `The assistant changes ${name}'s list`);
-}
-
-/**
- * What the assistant's first turn knows of the page (docs/assistant.md#the-page-context): metadata only, fixed when
- * the conversation begins. A summary of the view, the tasks shown (id and title, at most 20) and the open task; never
- * notes, plans or records, which the planner reads with the CLI. When the list shown is not the assistant's machine's,
- * the summary says so: the ids are that machine's, and the CLI acts on the assistant's machine.
- */
-async function pageContext({ signal }: { scope: string | null; signal: AbortSignal }): Promise<AssistantContext> {
-  const runsOn = (await readAiMachine(5000, signal)) ?? "";
+function pageContext(): PageContext {
   const shown = visible();
-  const many = allMode() || machines.length > 1;
-  const listName = allMode() ? L("全部机器", "all machines") : nameOf(via) || L("本机", "this machine");
-  const filters = [filterProject && L(`项目 ${filterProject}`, `project ${filterProject}`), filterTag && L(`标签 #${filterTag}`, `tag #${filterTag}`), query && L(`搜索“${query}”`, `search "${query}"`),
-    segApplies() && seg && (seg === "doing" ? L("只看进行中", "in progress only") : L("只看 AI 执行中", "AI running only"))].filter(Boolean);
-  const c = counts;
-  // The machine's whole list, whatever the filters: the planner's `list` starts from there.
-  const tally = c ? L(`整个清单：未完成 ${c.active}，待验收 ${c.review}，暂不处理 ${c.deferred}，已完成 ${c.done}`, `whole list: ${c.active} open, ${c.review} in review, ${c.deferred} deferred, ${c.done} done`) : "";
-  const parts = [
-    L(`待办「${VIEW_TITLE[view]}」视图`, `Todo, ${VIEW_TITLE[view]} view`) + (filters.length ? ` (${filters.join(", ")})` : ""),
-    many ? L(`显示 ${listName} 的清单`, `showing ${listName}'s list`) : "",
-    L(`显示 ${shown.length} 项`, `${shown.length} shown`) + (tally ? L("；", "; ") + tally : ""),
-    cur ? L(`打开的任务：#${cur.id} ${cur.title}`, `open task: #${cur.id} ${cur.title}`) : "",
-  ].filter(Boolean);
-  const runsName = nameOf(runsOn) || L("本机", "this machine");
-  if (allMode()) parts.push(L(`你在 ${runsName} 上运行，命令行只改 ${runsName} 的清单；条目的 machine 是它所在的机器，编号按机器各自计`, `you run on ${runsName} and the CLI changes ${runsName}'s list only; each item's machine is where it lives, and ids are per machine`));
-  else if (runsOn !== via) parts.push(L(`注意：显示的是 ${listName} 的清单，你在 ${runsName} 上运行，命令行改的是 ${runsName} 的清单，这些编号是 ${listName} 的`, `note: the list shown is ${listName}'s; you run on ${runsName} and the CLI changes ${runsName}'s list, so these ids are ${listName}'s`));
-  const item = (t: { id: number; title: string; m?: string }, open = false) => ({ kind: "todo", id: t.id, title: t.title, ...(allMode() ? { machine: nameOf(t.m ?? "") || L("本机", "this machine") } : {}), ...(open ? { open: true } : {}) });
-  const openOnPage = cur ? [item({ id: cur.id, title: cur.title, m: allMode() ? detailVia : via }, true)] : [];
-  const rest = shown.filter((t) => !(cur && t.id === cur.id && (t.m ?? via) === (allMode() ? detailVia : via))).map((t) => item(t));
-  const items = [...openOnPage, ...rest].slice(0, 20);
-  const filter: Record<string, string> = { ...(filterProject ? { project: filterProject } : {}), ...(filterTag ? { tag: filterTag } : {}), ...(query ? { q: query } : {}), ...(seg && segApplies() ? { only: seg } : {}), list: allMode() ? "all" : nameOf(via) || "this" };
-  return { summary: parts.join(L("；", "; ")), items, view: { name: view, filter, count: shown.length }, ...(openOnPage.length + rest.length > items.length ? { more: openOnPage.length + rest.length - items.length } : {}) };
+  const here = nameOf("") || L("本机", "this machine");
+  const filters = [filterProject && L(`项目 ${filterProject}`, `project ${filterProject}`), filterTag && `#${filterTag}`, query && L(`搜索“${query}”`, `search "${query}"`),
+    segApplies() && seg && (seg === "doing" ? L("进行中", "in progress") : L("AI 执行中", "AI running"))].filter(Boolean);
+  const whose = allMode() ? L("全部机器", "all machines") : via ? L(`${nameOf(via)} 的清单`, `${nameOf(via)}'s list`) : "";
+  const summary = cur
+    ? [L(`任务 #${cur.id}「${cur.title.slice(0, 80)}」`, `Task #${cur.id} “${cur.title.slice(0, 80)}”`), at() ? nameOf(at()) : ""].filter(Boolean).join(" · ")
+    : [L(`待办「${VIEW_TITLE[view]}」`, `Todo, ${VIEW_TITLE[view]}`), ...filters, L(`${shown.length} 项`, `${shown.length} shown`), whose].filter(Boolean).join(" · ");
+  const item = (t: { id: number; title: string; status: Status }, m: string, open = false): ContextItem => ({ kind: "todo", id: t.id, title: t.title, ...(open ? { open: true } : {}), ...(t.status === "open" ? {} : { status: t.status }), ...(m ? { machine: nameOf(m) } : {}) });
+  const items = [...(cur ? [item(cur, at(), true)] : []), ...shown.filter((t) => !(cur && t.id === cur.id && (t.m ?? via) === at())).map((t) => item(t, t.m ?? via))];
+  const filter = { ...(filterProject ? { project: filterProject } : {}), ...(filterTag ? { tag: filterTag } : {}), ...(query ? { q: query } : {}), ...(seg && segApplies() ? { only: seg } : {}), ...(machines.length > 1 ? { list: allMode() ? "all machines" : nameOf(via) || here, here } : {}) };
+  return fitContext({ summary, items, view: { name: view, filter, count: shown.length } });
 }
-/** The list or the open task changed: "Current page" in the assistant reads the context again (debounced). */
+/** The list or the open task changed: tell the Space (debounced). */
 let contextTimer: ReturnType<typeof setTimeout> | undefined;
-const contextMoved = () => { if (!assistantOn) return; clearTimeout(contextTimer); contextTimer = setTimeout(() => window.SpaceAssistant?.refreshContext(), 300); };
-/** Another machine's list (or every machine's) is shown: another scope, and whose list the assistant changes may differ. */
-function pageMoved() {
-  if (!assistantOn) return;
-  window.SpaceAssistant?.setScope(scopeName());
-  renderAiMachine();
-  void readAiMachine(0);
+const contextMoved = () => { clearTimeout(contextTimer); contextTimer = setTimeout(() => window.spaceTalk?.context?.(pageContext()), 300); };
+/** The script (index.html adds it) is there: it may come after the first draw. A conversation that answered may have changed the list. */
+function talkReady() {
+  contextMoved();
+  window.spaceTalk?.onAnswer?.(() => void pollChanges(true));
 }
-// Text selected in the list or the open task: a chip the person may attach to their next message.
-let selectionTimer: ReturnType<typeof setTimeout> | undefined;
-document.addEventListener("selectionchange", () => {
-  if (!assistantOn) return;
-  clearTimeout(selectionTimer);
-  selectionTimer = setTimeout(() => {
-    const sel = document.getSelection();
-    const text = sel?.toString().trim() ?? "";
-    const at = sel?.anchorNode instanceof Element ? sel.anchorNode : sel?.anchorNode?.parentElement;
-    if (text && at && (els.list.contains(at) || els.detail.contains(at))) window.SpaceAssistant?.offerSelection(text.slice(0, 2000));
-  }, 500);
-});
+if (window.spaceTalk) talkReady();
+else document.querySelector('script[src="/_space/talk.js"]')?.addEventListener("load", talkReady);
 
 /**
  * Changes made elsewhere show without a reload: the planner's CLI calls, the sweep, another tab, another app. The page
- * polls each shown machine's change mark (`GET /api/changes`) and reads the list again when one moved. Every 3 s for
- * ten minutes after the person used the AI column and while a conversation about a todo goes on, else every 30 s; not
- * while the tab is hidden. ai-space's assistant
- * says nothing to the page when a turn ends, so polling is the page's only way to know.
+ * reads the list and the open task again when a conversation finished an answer (`onAnswer`), and asks each shown
+ * machine for its change mark (`GET /api/changes`): when the person comes back to the page, every 3 s while a
+ * conversation about a todo goes on, else every 30 s; not while the tab is hidden.
  */
 const POLL_FAST_MS = 3_000;
 const POLL_SLOW_MS = 30_000;
-const AI_ACTIVE_MS = 10 * 60_000;
-let aiActiveUntil = 0;
 const marks = new Map<string, string>();
 /** Machines that answered no mark (an older ai-todo): not asked again. */
 const noMark = new Set<string>();
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let polling = false;
+/** An answer came while the marks were being read: read once more after. */
+let pollAgain = false;
 /** A conversation on the page is going on: its state changes in ai-space, not here. */
 const talkGoing = () => going(curTalk) || [...todos, ...active].some((t) => going(talkOf(t)));
 function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = undefined;
-  if (document.hidden || !(assistantOn || talkGoing())) return;
-  pollTimer = setTimeout(() => { pollTimer = undefined; void pollChanges(); }, Date.now() < aiActiveUntil || talkGoing() ? POLL_FAST_MS : POLL_SLOW_MS);
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => { pollTimer = undefined; void pollChanges(); }, talkGoing() ? POLL_FAST_MS : POLL_SLOW_MS);
 }
-async function pollChanges() {
-  if (polling) return;
+/** `sure`: something is known to have changed (an answer), so the list is read whatever the marks say. */
+async function pollChanges(sure = false) {
+  if (polling) { pollAgain ||= sure; return; }
   polling = true;
-  let moved = false;
+  let moved = sure;
   try {
     const ask = (allMode() ? machines.filter((x) => x.online).map((x) => x.via) : [via]).filter((m) => !noMark.has(m));
     await Promise.all(ask.map(async (m) => {
@@ -2053,39 +1981,28 @@ async function pollChanges() {
         if (before === undefined ? talkGoing() : before !== mark) moved = true;
       } catch (e) { if (/HTTP 404|not found/i.test((e as Error).message)) noMark.add(m); }
     }));
-    if (moved) await Promise.all([load(), refreshRuns()]);
-  } finally { polling = false; schedulePoll(); }
+    if (moved) await Promise.all([load(), refreshDetail()]);
+  } finally {
+    polling = false;
+    if (pollAgain) { pollAgain = false; void pollChanges(true); } else schedulePoll();
+  }
 }
-const aiUsed = () => {
-  const was = Date.now() < aiActiveUntil;
-  aiActiveUntil = Date.now() + AI_ACTIVE_MS;
-  if (!was && assistantOn) schedulePoll();
-};
-// The assistant's events leave its shadow root at its host, inside #chat.
-for (const type of ["pointerdown", "keydown", "focusin"]) $("#rail").addEventListener(type, aiUsed);
-let aiMachineTimer: ReturnType<typeof setTimeout> | undefined;
-$("#rail").addEventListener("pointerup", () => { clearTimeout(aiMachineTimer); aiMachineTimer = setTimeout(() => void readAiMachine(0), 1000); });
+/** Back on the page, from another tab or from the conversation beside it: look at once. */
+const cameBack = () => { if (!document.hidden) void pollChanges(); };
+window.addEventListener("focus", cameBack);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { clearTimeout(pollTimer); pollTimer = undefined; return; }
-  if (!assistantOn) { if (talkGoing()) void pollChanges(); return; }
-  void readAiMachine(0);
-  void pollChanges();
+  cameBack();
 });
 
 // ---- drawers (narrow screens)
-/** The left column below 960 px and the AI column below 1200 px are drawers: classes on body (ai-space docs/ui-kit.md). */
-function openDrawer(cls: "sp-open-nav" | "sp-open-aside") {
-  document.body.classList.remove("sp-open-nav", "sp-open-aside");
-  document.body.classList.add(cls, "sp-sheet-open");
-}
-function closeDrawers() { document.body.classList.remove("sp-open-nav", "sp-open-aside", "sp-sheet-open"); }
-$("#ai-toggle").onclick = () => openDrawer("sp-open-aside");
-$("#m-ai").onclick = () => openDrawer("sp-open-aside");
+/** The left column below 960 px is a drawer: classes on body (ai-space docs/ui-kit.md). */
+function openNav() { document.body.classList.add("sp-open-nav", "sp-sheet-open"); }
+function closeDrawers() { document.body.classList.remove("sp-open-nav", "sp-sheet-open"); }
 $("#side-close").onclick = closeDrawers;
-for (const q of ["(min-width: 1200px)", "(min-width: 960px)"]) matchMedia(q).addEventListener("change", (e) => { if (e.matches) closeDrawers(); });
+matchMedia("(min-width: 960px)").addEventListener("change", (e) => { if (e.matches) closeDrawers(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.body.classList.contains("sp-sheet-open") && els.detail.hidden && !document.querySelector("dialog[open]")) closeDrawers(); });
-$("#ai-close").onclick = closeDrawers;
-$("#menu").onclick = () => openDrawer("sp-open-nav");
+$("#menu").onclick = openNav;
 
 // ---- machines
 /**
@@ -2107,6 +2024,7 @@ async function loadMachines() {
   // The machine shown turned out offline before its list came: say so; a late answer still replaces it.
   else if (!allMode() && offline(via) && !answers.has(via)) { unread.set(via, null); renderList(); }
   renderMachines();
+  contextMoved();
   const counted = (v: string) => allMode() || v === via;
   for (const x of machines) {
     if (!x.online || counted(x.via)) continue;
@@ -2122,7 +2040,6 @@ function renderMachines() {
   $("#m-group").hidden = !many;
   const total = machines.reduce((s, x) => s + (x.active ?? 0), 0);
   // A machine that did not answer keeps its row, with a red dot and the reason in the title; an offline one a hollow dot.
-  renderAiMachine();
   const state = (x: Machine) => (!x.online ? "off" : x.error ? "bad" : "on");
   const word = (x: Machine) => (!x.online ? L("离线", "offline") : x.error ? L("读取失败", "could not be read") : L("在线", "online"));
   nav.innerHTML = `<li><button type="button" class="sp-nitem" data-machine="${ALL}" aria-pressed="${allMode()}">${navIcon("layers")}<span class="nl">${L("全部机器", "All machines")}</span><span class="sp-nc">${numHtml("m:*", total)}</span></button></li>` + machines.map((x) => `<li><button type="button" class="sp-nitem" data-machine="${esc(x.via)}" aria-pressed="${x.via === via}" title="${esc(!x.online ? L(`离线${x.asOf ? `，最后在线 ${new Date(x.asOf).toLocaleString()}` : ""}`, `Offline${x.asOf ? `, last seen ${new Date(x.asOf).toLocaleString()}` : ""}`) : x.error ? L(`读取失败：${x.error}`, `Could not read: ${x.error}`) : "")}"><span class="mdot ${state(x)}${machineBusy(x.via) ? " busy" : ""}" role="img" aria-label="${word(x)}"><i></i></span><span class="nl mname"><span class="nm">${esc(x.name)}</span>${x.via ? "" : `<span class="mtag">${L("本机", "this one")}</span>`}</span>${!x.online ? `<span class="sp-nc off">${L("离线", "offline")}</span>` : x.error ? `<span class="sp-nc bad">${L("失败", "failed")}</span>` : `<span class="sp-nc">${numHtml(`m:${x.via}`, x.active ?? 0)}</span>`}</button></li>`).join("");
@@ -2149,17 +2066,15 @@ $("#machines").addEventListener("click", (e) => {
   renderMachines();
   closeDrawers();
   void load().catch((err) => toast((err as Error).message));
-  pageMoved();
 });
 
 // ---- boot
-// The machine list, the list and the AI panel start together: the list needs only the machine shown (the
+// The machine list and the list start together: the list needs only the machine shown (the
 // address or the last pick), and loadMachines falls back to this machine when that one is not listed. 全部机器
 // needs the machines first.
 (async () => {
   const listed = loadMachines();
   const shown = allMode() ? listed.then(() => (allMode() ? load() : undefined)) : load();
-  void startAssistant();
   const params = new URLSearchParams(location.search);
   const wanted = Number(params.get("todo"));
   const wantedAt = params.get("at") ?? "";

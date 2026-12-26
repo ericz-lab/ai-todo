@@ -7,7 +7,7 @@
 
 spec: 2
 name: ai-todo
-version: 0.2.6
+version: 0.2.8
 title: Todo
 description: A todo list with one AI entry that turns free text into tasks, changes the list on request and plans the day; a task can be handed to the AI to do.
 icon: icon.png
@@ -21,11 +21,6 @@ i18n:
       planner: { title: 规划师, description: 从命令行读清单、加任务、标完成，帮你安排一天。 }
     widgets:
       next: { title: 待办 · 待验收 }
-    assistant:
-      presets:
-        - { label: 记成任务, prompt: "把这段话拆成任务加进清单：" }
-        - { label: 改清单, prompt: "改一下清单：" }
-        - { label: 排今天, prompt: 根据截止时间和优先级，给我今天的执行顺序，简短。待验收的单独列出。 }
 
 requires:
   spaceApi: 1
@@ -61,7 +56,8 @@ counterparts:
   protocol: 1
   paths: [/api/remote]
 
-# Chat identity on the panel and on the page's assistant: reads and changes the list through the CLI.
+# Chat identity on the panel and beside the page (the bar's New conversation): reads and changes the list through the CLI.
+# `tools` are passed as --allowedTools, so its CLI runs without asking; anything else asks the person first.
 agents:
   - name: planner
     title: Todo Planner
@@ -70,18 +66,6 @@ agents:
     prompt: agents/planner.md
     tools: [Read, Grep, Glob, "Bash(bun src/cli.ts *)"]
     skills: [./skills/todo]
-
-# The page's AI column (ai-space docs/assistant.md): the planner, mounted inline by web/app.ts. `default` is the
-# narrowest tier that works: the planner's `tools` are passed as --allowedTools, so its CLI runs without asking, and
-# anything else (an edit, another command) asks the person in the assistant first.
-assistant:
-  agent: planner
-  placement: inline
-  permission: default
-  presets:
-    - { label: Turn into tasks, prompt: "Turn this into tasks on the list: " }
-    - { label: Change the list, prompt: "Change the list: " }
-    - { label: Plan today, prompt: "From the due dates and priorities, give me today's order, briefly. List what waits for review apart.", send: true }
 
 # What other apps call through ai-space (docs/events.md). The caller's name goes into each
 # todo's `created` event.

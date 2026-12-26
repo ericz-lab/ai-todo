@@ -5,10 +5,9 @@
  * Routes: the page (/), todos (/api/todos…), the AI entry (/api/ai/parse: free text to drafts;
  * /api/todos/:id/talk: a conversation in ai-space about one todo, stored as a run; /api/todos/:id/execute:
  * the same through the model service, streamed, for the CLI, the sweep and an older ai-space),
- * the list's change mark (/api/changes, which the page polls to show changes made elsewhere, the
- * assistant's planner among them) and the panel widget (/api/widget). The page's assistant is
- * ai-space's (`/_space/assistant*`, served by the Space on this app's origin); it talks to the
- * planner agent, which changes the list through the CLI.
+ * the list's change mark (/api/changes, which the page polls to show changes made elsewhere) and
+ * the panel widget (/api/widget). Conversations with the planner agent are ai-space's; it changes
+ * the list through the CLI.
  */
 import type { Database } from "bun:sqlite";
 import { KEY_RE, mimeOfKey, newKey, openStore, sniffImage, type BlobStore } from "./blobs.ts";

@@ -13,8 +13,8 @@
  * Both carry the same JSON envelope (method, path, body in base64 so a multipart upload survives),
  * and both bring `/api/remote`'s answer back whole: status, content type and bytes (an image too).
  * Streams do not cross: an execution on another machine is started detached (`?detach=1`) and
- * followed with `GET /api/runs/:id`. The assistant does not come this way: it runs the planner on
- * the machine picked in its own menu, through ai-space.
+ * followed with `GET /api/runs/:id`. A conversation with the planner does not come
+ * this way: ai-space runs it on a machine, and it changes that machine's list.
  */
 
 import { gunzipSync } from "node:zlib";

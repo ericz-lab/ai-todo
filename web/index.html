@@ -21,7 +21,7 @@
 <link rel="stylesheet" href="./styles.css">
 <!-- ai-space usage heartbeat (docs/usage.md); added at runtime so Bun's HTML bundler leaves it alone -->
 <script>(function(){var s=document.createElement("script");s.src="/_space/usage.js";s.defer=true;document.head.appendChild(s)})()</script>
-<!-- ai-space conversations beside the page (docs/talks.md): window.spaceTalk; a 404 on an older ai-space -->
+<!-- ai-space conversations beside the page (docs/talks.md): window.spaceTalk, used by app.ts once it loaded; a 404 on an older ai-space -->
 <script>(function(){var s=document.createElement("script");s.src="/_space/talk.js";s.defer=true;document.head.appendChild(s)})()</script>
 <!-- ai-space feedback button (docs/feedback.md); shows only when the owner turned it on; a 404 on an older ai-space -->
 <script>(function(){var s=document.createElement("script");s.src="/_space/feedback.js";s.defer=true;document.head.appendChild(s)})()</script>
@@ -98,12 +98,11 @@
     </div>
   </nav>
 
-  <div class="sp-work has-aside">
+  <div class="sp-work">
     <main class="sp-center" id="main">
       <div class="sp-mbar" data-space-bar>
         <button type="button" class="sp-icon-btn" id="menu" data-space-item aria-label="视图 / 筛选" title="视图 / 筛选" data-en-aria="Views / filters" data-en-title="Views / filters"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
         <strong>Todo</strong>
-        <button type="button" class="sp-icon-btn" id="m-ai" data-space-item aria-label="AI 助手" title="AI 助手" data-en-aria="AI assistant" data-en-title="AI assistant"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.5l-1.8-5.9L4.5 10.8 10.2 9Z"/></svg></button>
       </div>
 
       <header class="sp-head" data-space-bar>
@@ -112,7 +111,6 @@
           <div class="sp-head-sub"><span id="today-chip" data-space-item></span></div>
         </div>
         <div class="sp-head-actions">
-          <button type="button" class="sp-btn sp-only-mid" id="ai-toggle" data-space-item><svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18.5l-1.8-5.9L4.5 10.8 10.2 9Z"/></svg><span data-en="AI assistant">AI 助手</span></button>
           <button type="button" class="sp-btn-ink" id="new-todo" data-space-item="main"><svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-en="New todo">新建待办</span></button>
         </div>
       </header>
@@ -129,15 +127,6 @@
       <section class="sp-tile stats" id="kpis" aria-label="统计" data-en-aria="Stats"></section>
       <section class="sp-tile list" id="list" aria-label="待办列表" data-en-aria="Todo list"></section>
     </main>
-
-    <aside class="sp-tile sp-aside" id="rail" aria-labelledby="ai-title">
-      <div class="sp-aside-head">
-        <h2 class="sp-tt" id="ai-title"><span class="sp-sq" aria-hidden="true"></span><span data-en="AI assistant">AI 助手</span></h2>
-        <button type="button" class="sp-icon-btn sp-aside-close" id="ai-close" aria-label="关闭 AI 助手" title="关闭" data-en-aria="Close AI assistant" data-en-title="Close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
-      </div>
-      <p class="ai-on" id="ai-on" role="status" hidden></p>
-      <div class="ai-body" id="chat"></div>
-    </aside>
   </div>
 </div>
 
